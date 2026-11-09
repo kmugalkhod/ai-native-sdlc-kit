@@ -225,6 +225,25 @@ changes / Resume** buttons there run the same commands as above (`architecture-a
 `resume`), so the running team picks the decision up. Clicking a waiting card, the "needs you" pill or a banner opens
 it. Everything agents write is shown as escaped text: no agent can put script on the page.
 
+**The board is the control room for the whole run.** `/sdlc:loop` starts it in step 0, so a new run is visible
+from its intent, long before any plan:
+- **Stages** across the top — Intent · Spec · Architecture · Plan · Design · Build · QA · Review · Done — each done,
+  in progress, skipped, or *waiting for you* (click it to open that document in Review).
+- **One approval point.** Every gate (intent, spec, architecture, plan, design, escalations, review) waits in
+  `gate.py ask`; you answer once — Approve / Request changes / Stop in the Review tab, or in the chat (the session
+  records it with `gate.py decide`). Whichever comes first ends the wait; nothing asks twice.
+- **YOLO** switch (top right): no approvals are asked from then on, including what is waiting right now — the
+  architecture and designs are approved, a stuck task goes back to the team once with a "decide yourself" note.
+  Pushes to main and production deploys keep their own human gates. Only a human switches it (the board, or
+  `gate.py yolo on|off` in your terminal); agents are blocked from it.
+- **Models per phase** (the sliders icon): Intent & spec, Architecture, Plan, Design, Build, QA, Review & gates —
+  each `haiku` / `sonnet` / `opus` (the list is `model_choices` in config), or "all phases" in one click. Stored in
+  `.sdlc/state/controls.json`, layered over `.sdlc/config.json` (which stays untouched); new agent runs pick it up
+  at once. Same from a terminal: `gate.py models all=haiku architect=opus`.
+- **Runs** picker: the live run and every earlier one. A finished run's board is saved to
+  `.sdlc/state/history/<change>.json` when the board moves on (a finished board is archived automatically when the
+  next change is planned), and stays readable there.
+
 **Configure per project** (`.sdlc/config.json`, human-owned):
 
 ```json

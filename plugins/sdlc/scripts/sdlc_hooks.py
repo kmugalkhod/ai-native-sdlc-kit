@@ -257,8 +257,10 @@ def pre_bash(root: Path, cfg: dict, payload: dict) -> None:
 
     # 2b. Human-only board actions: an agent session (SDLC_AGENT set by the team lead) cannot approve a design,
     #     even by clearing the variable inline.
-    if os.environ.get("SDLC_AGENT") and re.search(r"board\.py\s+(design-(approve|changes)|resume)\b", cmd):
-        block(root, "Only the human approves a design or resumes an escalated task. Ask them on the board instead.",
+    if os.environ.get("SDLC_AGENT") and re.search(
+            r"board\.py\s+(design-(approve|changes)|resume)\b|gate\.py\s+(decide|yolo\s+(on|off)|models\s+\S+=)"
+            r"|team\.py\s+architecture-(approve|changes)\b|/api/(controls|review/decide|design|resume)\b", cmd):
+        block(root, "Only the human approves, resumes, or switches YOLO and models. Ask them on the board instead.",
               command=cmd)
 
     # 3. No direct push to protected branches: everything the agent writes arrives as a PR.

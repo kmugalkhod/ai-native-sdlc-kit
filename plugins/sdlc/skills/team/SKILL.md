@@ -37,9 +37,19 @@ python3 .sdlc/bin/team.py plan <change> [--developers N]
 ```
 Show the tree it prints (stories, tasks, who, what waits for the design) and any **PLAN WARNINGS** (a dependency
 chain that would leave developers idle, tasks too big). With warnings, propose the fix to the user first: loosen the
-named dependencies (depend on an interface or API contract, not the whole feature), split the big tasks. Gate with AskUserQuestion: "Start the team
-on this breakdown?" — **Start (Recommended)** / **Change something** / **Stop**. On a change: edit
-`<change>/breakdown.json` with the user, then run `plan` again (it reloads while no work has started).
+named dependencies (depend on an interface or API contract, not the whole feature), split the big tasks. Gate
+`plan` the **gate way** (below): "Start the team on this breakdown?" On changes: edit `<change>/breakdown.json` with
+their words, then run `plan` again (it reloads while no work has started).
+
+**The gate way — one answer, from the board OR the chat.** Every human decision here goes through
+`python3 .sdlc/bin/gate.py ask <change> <kind>` run with run_in_background: true (timeout 7200000), where kind is
+`plan`, `architecture`, `design:<KEY>` or `escalated:<KEY>`. In the same reply tell the user in one or two lines what
+waits and: "Decide in the board's Review tab (<board URL>), or reply here." Then end your turn — no AskUserQuestion.
+When it finishes, read `decision` (`approve`, `changes` with `text`, `resume`, `stop`, or `timeout` → ask again).
+If the user replies in the chat first, record exactly their answer with `python3 .sdlc/bin/gate.py decide <change>
+<kind> approve|changes|resume|stop "<their words>"` (this ends the wait too). With YOLO on (the user's switch on the
+board) every gate returns `approve` at once with `"yolo": true`: say one line and carry on. Start the board before the
+first gate: `python3 .sdlc/bin/board_server.py` (run_in_background: true; "already running" is fine).
 
 **Mid-run plan fix.** While the team runs, `breakdown.json` can still be edited (same tasks, same order) and
 `plan <change>` run again: tasks still in To Do take the new dependencies and text; started work is left alone.
@@ -51,7 +61,8 @@ commands. Fix what it names; don't guess.
 Teammates' permission prompts all land in this window and stall the team. Ask with AskUserQuestion: "Pre-approve the
 commands teammates need (git, python, npm, tests, file edits) for this project? `git push` stays blocked." —
 **Pre-approve (Recommended)** / **Ask me each time**. On yes: `python3 .sdlc/bin/team.py allow`, then tell the user to
-restart Claude Code only if it says the rules did not load.
+restart Claude Code only if it says the rules did not load. With YOLO on (`python3 .sdlc/bin/gate.py yolo`), don't
+ask: run `team.py allow` and say so in one line.
 
 ## 4. Start
 ```bash
@@ -97,28 +108,20 @@ is still silent long after that, look at its transcript; if it is truly stuck, a
 **Away from the keyboard?** If `notify` is configured, start `python3 .sdlc/bin/notify.py serve` with
 run_in_background: true: designs, escalations and handovers reach the phone with buttons that act.
 
-## 6. The human, only when `waiting_for_human` says so
-- **Architecture approval** (`what: architecture approval`, card A-1): `prepare` ran the architect (Opus) before the
-  planner, and nothing is planned yet.
-  1. Show the user `files` (`sdlc/architecture.png`, `sdlc/ARCHITECTURE.md`, the editable `.drawio`) and `decisions`.
-  2. Ask each item in `open_questions` with AskUserQuestion, and record the answers with `architecture-changes`.
-  3. Ask "Approve this architecture?": **Approve (Recommended)** / **Request changes** / **Stop**.
-     - Approve: run `python3 .sdlc/bin/team.py architecture-approve <change> "<their note>"`.
-     - Changes: ask what to change, then run `python3 .sdlc/bin/team.py architecture-changes <change> "<their words>"`.
-  4. Then run **`prepare` again**: it revises the architecture or plans against the approved one.
-
-  Run these commands only after the user has chosen. Never approve the architecture yourself.
-  Also tell the user they can read it and ask the architect questions in the board's **Review** tab
-  (`http://127.0.0.1:<board_port>/#review`), and approve there. If `prepare` shows it approved, carry on.
+## 6. The human, only when `waiting_for_human` says so — always the gate way (step 2)
+With YOLO on, `team.py` approves architecture and designs itself and sends a stuck task back once with a
+decide-yourself note, so these rarely appear; when they do, the gate returns at once.
+- **Architecture approval** (`what: architecture approval`): `prepare` ran the architect (Opus by default) before
+  the planner; nothing is planned yet. Tell the user in two lines: the `decisions` and `open_questions`, and that they
+  can read it and ask the architect in the Review tab. Gate `architecture`. On `approve` (the approval is already
+  recorded and committed) or `changes` (already sent to the architect): run **`prepare` again** — it plans against
+  the approved architecture, or revises it first.
 - **Permissions** (`what: permissions`): teammates' commands are waiting for clicks in this window, which makes the
-  team many times slower. Ask with AskUserQuestion as in step 3; on yes run `python3 .sdlc/bin/team.py allow`.
-- **Design approval** (`what: design approval`): give the user the `mockup` link, then AskUserQuestion "Approve the
-  design?" — **Approve (Recommended)** / **Request changes** / **Stop**. Approve → `python3 .sdlc/bin/board.py
-  design-approve D-1 "<their note>"`; changes → ask what, then `python3 .sdlc/bin/board.py design-changes D-1
-  "<their words>"`. Then `next`. Run these only after the user chose. Backend work never waits for this.
-- **Escalated** (`what: escalated`): show the reason, ask the user for guidance; the **user** resumes it
-  (`python3 .sdlc/bin/board.py resume <key> "<guidance>"` in their terminal, or *Resume with guidance* on the board).
-  Then `next`.
+  team many times slower. Ask as in step 3; on yes run `python3 .sdlc/bin/team.py allow`.
+- **Design approval** (`what: design approval`): one line with the `mockup` link, then gate `design:<key>`. Whatever
+  it returns, run `next`. Backend work never waits for this.
+- **Escalated** (`what: escalated`): one line with the reason, then gate `escalated:<key>` — the user's guidance
+  resumes it. Then `next`.
 
 ## 7. Finish
 When `finished` is true:
@@ -142,5 +145,5 @@ Separate headless agents per task — slower. For status questions run only `pyt
 search for ports or processes. Design approval and escalations work as in step 6, then re-run `team.py run`.
 
 ## Never
-Push to main, edit `.sdlc/config.json`, run `team.py reset`, merge branches yourself, or approve a design or resume a
-task without the human choosing it.
+Push to main, edit `.sdlc/config.json`, run `team.py reset`, merge branches yourself, approve anything or resume a
+task without the human choosing it, or switch YOLO or the models (only the human does, on the board).
