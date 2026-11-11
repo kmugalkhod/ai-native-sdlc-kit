@@ -52,7 +52,13 @@ claude plugin marketplace add "$DEST" --scope "$SCOPE"
 say "Installing $PLUGIN@$MARKET (scope: $SCOPE)"
 claude plugin install "$PLUGIN@$MARKET" --scope "$SCOPE"
 
-# 4. verify
+# 4. let sessions read the kit's own stage files without a prompt (and never edit them)
+if [ -n "$PY" ]; then
+  if [ "$SCOPE" = "user" ]; then SETTINGS="$HOME/.claude/settings.json"; else SETTINGS="$PWD/.claude/settings.local.json"; fi
+  "$PY" "$DEST/plugins/sdlc/scripts/kit_access.py" --dir "$DEST" --settings "$SETTINGS" || warn "could not update $SETTINGS; start sessions with: claude --add-dir $DEST"
+fi
+
+# 5. verify
 if claude plugin list 2>/dev/null | grep -q "$PLUGIN@$MARKET"; then
   say "Installed."
 else
@@ -67,4 +73,5 @@ Next:
   3. Inside Claude:     /sdlc:loop <your idea>
 
 Uninstall:  claude plugin uninstall sdlc@ai-native-sdlc && claude plugin marketplace remove ai-native-sdlc
+            python3 ~/.ai-native-sdlc/plugins/sdlc/scripts/kit_access.py --dir ~/.ai-native-sdlc --remove
 EOF

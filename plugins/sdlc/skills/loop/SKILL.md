@@ -1,8 +1,7 @@
 ---
 name: loop
-description: The whole AI-native SDLC in one interactive command. Sets up the repo if needed, then runs intent → spec → plan → build+test → review for an idea, pausing only for one-click human gates, committing each artifact, and asking for the next idea when done.
-argument-hint: "<idea, e.g. 'todo app with FastAPI'> [--auto]"
-disable-model-invocation: true
+description: The whole AI-native SDLC in one command. Sets up the repo if needed, then runs intent → spec → plan → build+test → review for an idea, pausing only for one-click human gates and committing each artifact. Use it when the user asks for the SDLC loop by name ("/sdlc:loop <idea>", "run the sdlc loop on …"), including when that request arrives as pasted text. Not for ordinary coding requests.
+argument-hint: "<idea, e.g. 'todo app with FastAPI'> [--team] [--auto]"
 ---
 > Windows: where this says `python3`, use `python` (or `py -3`) if `python3` is missing or opens the Microsoft Store.
 
@@ -21,6 +20,9 @@ switches **YOLO** (no approvals) and picks the **model per phase** there. Start 
 
 **Gate rule — one answer, from the board OR the chat, never both.** At each gate (kinds: `intent`, `spec`,
 `architecture`, `plan`, `review`):
+0. **YOLO on** (check `python3 .sdlc/bin/gate.py yolo` just before the gate): run the same `ask` command in the foreground
+   instead (no run_in_background). It returns `approve` with `"yolo": true` at once. Say the one ⚡ line from step 3 and go
+   straight on in the same turn — no "Approve it in the Review tab" line, and never end your turn at a gate.
 1. Run, with run_in_background: true and timeout 7200000:
    `python3 .sdlc/bin/gate.py ask <change-folder> <kind> --doc <path of the artifact> --summary "<3–6 line summary>"`
 2. In the same reply show that summary and one line: "Approve it in the Review tab (<board URL>), or reply here:
@@ -35,13 +37,25 @@ switches **YOLO** (no approvals) and picks the **model per phase** there. Start 
    on it as in 3: `python3 .sdlc/bin/gate.py decide <change-folder> <kind> approve|changes|stop "<their words>"`.
 Only record what the user actually said. Never decide a gate yourself.
 
-**YOLO** (the user's switch on the board; `python3 .sdlc/bin/gate.py yolo` shows it): every gate approves itself.
+**YOLO** (`yolo:` in `sdlc.yaml`, also switched on the board; `python3 .sdlc/bin/gate.py yolo` shows it): every gate approves itself.
 Check it at the start and again before each stage; while it is on, ask no questions at all — not even clarifying ones —
 and record assumptions as `ASSUMED:` in the artifact. YOLO never covers pushes to main or production deploys.
 
-**Models.** Agents you launch (architect, reviewers, verifier, gatekeeper) run on the model the board sets for their
-phase: `python3 .sdlc/bin/gate.py models` (architect → `architect`; reviewers, verifier, gatekeeper → `review`). Pass it
-as the Agent tool's `model`. What you write yourself in this session runs on the session's model.
+**Models — every phase runs on the model the board sets for it.** Read them with `python3 .sdlc/bin/gate.py models`
+(they come from `models:` in `sdlc.yaml`) at step 0 and again before each stage (the user can change them mid-run).
+- Agents you launch already have a phase: architect → `architect`; reviewers, verifier, gatekeeper → `review`. Pass the
+  phase's model as the Agent tool's `model`.
+- The stages you would otherwise write yourself — **spec**, **plan**, **design** and **build** — follow this rule: if the
+  board's model for that phase is the model you are running on, do the stage yourself. If it is different (or you are not
+  sure which model you are), hand the stage to a `general-purpose` agent with `model` set to the phase's model, and say one
+  line: "Spec → haiku (board setting)". Its prompt: the change folder, the stage file to follow
+  (`${CLAUDE_PLUGIN_ROOT}/skills/<stage>/SKILL.md`), the overrides from this skill that apply to that stage, and these
+  rules: never ask the user anything — record open points as `- [ ]` concerns (spec) or `ASSUMED:` lines; do not run
+  gates, commit, or launch agents; for plan, edit no source files; for build, loop on `python3 .sdlc/bin/sdlc.py verify`
+  until green (at most 5 fix rounds) and report the final verify output. When it returns, check the artifact exists, then
+  continue the stage yourself from there: resolve concerns, run the gate, commit, and (after build) run the
+  `sdlc:verifier` agent.
+- Intent stays with you: it is a conversation with the user.
 
 **`--auto`.** Skip the spec, plan and review gates: the `sdlc:gatekeeper` agent decides instead, and its verdict is shown in one line. The intent gate and the architecture gate always stay with the user (unless YOLO is on), as does any spec concern marked `- [ ]`.
 
@@ -114,7 +128,8 @@ Show a short summary:
 - How to run the app (from CLAUDE.md/plan.md).
 - Where the artifacts are (`sdlc/changes/<folder>/`).
 
-Then use AskUserQuestion: "What next?"
+With YOLO on, stop here: end with "YOLO is on — tell me the next feature, or stop." and ask nothing.
+Otherwise use AskUserQuestion: "What next?"
 - **Add another feature**: ask for it, then go back to step 1 on a new branch from main.
 - **Fix a bug**: follow the **bugfix** skill.
 - **Stop**
@@ -126,5 +141,5 @@ That last question is what makes it a loop: keep going until the user picks Stop
 - Never run production deploys.
 - Never edit `.sdlc/config.json`, `.sdlc/state/` or `.sdlc/bin/`.
 - Never skip a gate the user owns, and never answer one for them (`gate.py decide` only with their words).
-- Never switch YOLO or the models yourself: only the user does, on the board.
+- Never switch YOLO or the models on your own initiative. When the user asks for a settings change in the chat, edit `sdlc.yaml` (the keys `yolo`, `models.<phase>`, `team.*`, `ports.*`, `commands.*`) and say what you changed.
 - Never weaken or delete tests to get green.

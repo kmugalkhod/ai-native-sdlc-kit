@@ -98,18 +98,248 @@ def _merge(base: dict, over: dict) -> dict:
     return out
 
 
-def load_config(root: Path) -> dict:
+def _base_config(root: Path) -> dict:
+    """Kit defaults + .sdlc/config.json (the team's committed baseline)."""
     try:
         user = json.loads((root / CONFIG_REL).read_text(encoding="utf-8"))
     except Exception as e:  # broken config must not silently disable gates
         print(f"sdlc: cannot parse {CONFIG_REL}: {e}; using defaults", file=sys.stderr)
         user = {}
-    cfg = _merge(json.loads(json.dumps(DEFAULTS)), user)  # a copy: the overrides below must not leak into DEFAULTS
-    for phase, model in (read_controls(root).get("models") or {}).items():  # the human's picks on the board win
+    return _merge(json.loads(json.dumps(DEFAULTS)), user)  # a copy: overrides must not leak into DEFAULTS
+
+
+def load_config(root: Path) -> dict:
+    """Effective config: defaults < .sdlc/config.json < older board picks (controls.json) < sdlc.yaml."""
+    cfg = _base_config(root)
+    for phase, model in (read_controls(root).get("models") or {}).items():
         for key in PHASE_KEYS.get(phase, []):
             if model:
                 _set(cfg, key, model)
+    for key, value in settings_overrides(read_settings(root)).items():
+        _set(cfg, key, value)
     return cfg
+
+
+# ---------------------------------------------------------------- sdlc.yaml: the one settings file a person edits
+SETTINGS_REL = "sdlc.yaml"
+# sdlc.yaml path -> config keys it drives. "models.<phase>" are added from PHASES below.
+SETTINGS_KEYS = {
+    "team.developers": ["team.developers"],
+    "team.qa_agents": ["team.qa_agents"],
+    "ports.board": ["team.board_port"],
+    "ports.holdout": ["holdout.port"],
+    "ports.qa": ["team.qa.port_base"],
+    "commands.setup": ["verify.setup"],
+    "commands.build": ["verify.build"],
+    "commands.test": ["verify.test"],
+    "commands.lint": ["verify.lint"],
+    "commands.start": ["team.qa.start_cmd", "holdout.start_cmd"],
+}
+_KEY_RE = re.compile(r"^(?P<ind>\s*)(?P<key>[A-Za-z_][\w-]*):(?:[ \t]+(?P<val>.*?))?\s*$")
+
+
+def _strip_comment(v: str) -> str:
+    """Drop a trailing ' # comment' that is not inside quotes."""
+    q = None
+    for i, c in enumerate(v):
+        if c in "\"'" and (q is None or q == c):
+            q = None if q else c
+        elif c == "#" and q is None and (i == 0 or v[i - 1] in " \t"):
+            return v[:i].rstrip()
+    return v.strip()
+
+
+def _scalar(v: str):
+    v = _strip_comment(v)
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        try:
+            return json.loads(v)
+        except Exception:
+            return v[1:-1]
+    if len(v) >= 2 and v[0] == v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    low = v.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    if low in ("", "null", "~"):
+        return ""
+    if re.fullmatch(r"-?\d+", v):
+        return int(v)
+    return v
+
+
+def parse_settings(text: str) -> dict:
+    """The small YAML subset sdlc.yaml uses: nested `key:` blocks and `key: value` lines, # comments.
+    A bare `key:` opens a block only when the next line is indented deeper; otherwise it is an empty value."""
+    rows = []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = _KEY_RE.match(line)
+        if m:
+            rows.append((len(m["ind"].expandtabs(2)), m["key"], m["val"]))
+    out: dict = {}
+    stack: list[tuple[int, dict]] = [(-1, out)]
+    for i, (ind, key, val) in enumerate(rows):
+        while ind <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+        bare = val is None or _strip_comment(val) == ""
+        if bare and i + 1 < len(rows) and rows[i + 1][0] > ind:
+            parent[key] = {}
+            stack.append((ind, parent[key]))
+        else:
+            parent[key] = "" if bare else _scalar(val)
+    return out
+
+
+def read_settings(root: Path) -> dict:
+    p = root / SETTINGS_REL
+    try:
+        return parse_settings(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    except Exception as e:
+        print(f"sdlc: cannot read {SETTINGS_REL}: {e}; ignoring it", file=sys.stderr)
+        return {}
+
+
+def _flat(d: dict, prefix: str = "") -> dict:
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.update(_flat(v, f"{prefix}{k}."))
+        else:
+            out[f"{prefix}{k}"] = v
+    return out
+
+
+def settings_keys() -> dict:
+    return {**{f"models.{p}": keys for p, _, keys in PHASES}, **SETTINGS_KEYS}
+
+
+def settings_overrides(settings: dict) -> dict:
+    """sdlc.yaml values as config keys. Empty values mean 'use the default'."""
+    keys, out = settings_keys(), {}
+    for path, value in _flat(settings).items():
+        if path in keys and value not in ("", None):
+            for k in keys[path]:
+                out[k] = value
+    return out
+
+
+def _fmt(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    v = str(v)
+    return json.dumps(v) if (v == "" or re.search(r"[:#{}\[\],&*!|>'\"%@`]|^\s|\s$", v)
+                             or v.lower() in ("true", "false", "yes", "no", "on", "off", "null")) else v
+
+
+def update_settings(root: Path, changes: dict) -> Path:
+    """Set `section.key` (or top-level `key`) values in sdlc.yaml in place, keeping comments and layout."""
+    p = ensure_settings(root)
+    lines = p.read_text(encoding="utf-8").splitlines()
+    for path, value in changes.items():
+        *sect, key = path.split(".")
+        section, start, end, found = sect[0] if sect else "", 0, len(lines), False
+        if section:  # the lines of that section: from `section:` to the next top-level key
+            idx = next((i for i, l in enumerate(lines) if re.match(rf"^{re.escape(section)}:\s*(#.*)?$", l)), None)
+            if idx is None:
+                lines += ["", f"{section}:"]
+                idx = len(lines) - 1
+            start = idx + 1
+            end = next((i for i in range(start, len(lines)) if re.match(r"^[A-Za-z_]", lines[i])), len(lines))
+        for i in range(start, end):
+            m = _KEY_RE.match(lines[i])
+            if m and m["key"] == key and (bool(m["ind"]) == bool(section)):
+                rest = lines[i][m.end("key") + 1:]
+                comment = ""
+                cut = _strip_comment(rest)
+                if len(rest.strip()) > len(cut):
+                    comment = "  " + rest.strip()[len(cut):].strip()
+                lines[i] = f"{m['ind']}{key}: {_fmt(value)}{comment}"
+                found = True
+                break
+        if not found:
+            lines.insert(end, f"{'  ' if section else ''}{key}: {_fmt(value)}")
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+    return p
+
+
+SETTINGS_TEMPLATE = """\
+# AI-native SDLC settings for this project. This is the only file you need to edit.
+# Change it by hand, on the board, or ask Claude in the chat ("set the build model to haiku").
+# Changes apply to the next stage or agent that starts. Agents working on their own can't change it.
+# This file is yours: it is not committed (see .gitignore). Advanced options: .sdlc/config.json.
+
+# true = no approval stops. Pushing to main and production deploys still always ask a human.
+yolo: {yolo}
+
+# Model per phase: {choices}
+models:
+  spec: {m_spec}  # intent and spec
+  architect: {m_architect}  # architecture
+  plan: {m_plan}
+  design: {m_design}  # screen mockups
+  build: {m_build}  # writing the code (developers)
+  qa: {m_qa}  # testing in the browser
+  review: {m_review}  # reviewers, gates, triage, evals
+
+# Agent team size, used by /sdlc:loop --team.
+team:
+  developers: {developers}
+  qa_agents: {qa_agents}
+
+# Ports. Give each copy of a project its own, so several can run side by side.
+ports:
+  board: {board}  # the board in your browser
+  holdout: {holdout}  # hidden-scenario checks
+  qa: {qa}  # first port for the QA agents' app servers
+
+# How to set up, build, test, lint and start this project. Empty = not used.
+commands:
+  setup: {setup}
+  build: {build}
+  test: {test}
+  lint: {lint}
+  start: {start}  # starts the app for QA; {{port}} is filled in
+"""
+
+
+def ensure_settings(root: Path) -> Path:
+    """Create sdlc.yaml from the current effective settings if it does not exist yet (and keep it out of git).
+    Older board picks in .sdlc/state/controls.json move into it."""
+    p = root / SETTINGS_REL
+    if not p.exists():
+        cfg = load_config(root)
+        c = read_controls(root)
+        v = {"yolo": _fmt(bool(c.get("yolo"))), "choices": ", ".join(cfg.get("model_choices") or ["haiku", "sonnet", "opus"])}
+        for ph, _, keys in PHASES:
+            v[f"m_{ph}"] = _fmt(_get(cfg, keys[0]) or "")
+        t, q = cfg["team"], cfg["team"]["qa"]
+        v.update(developers=t["developers"], qa_agents=t["qa_agents"], board=t["board_port"], holdout=cfg["holdout"]["port"],
+                 qa=q["port_base"], start=_fmt(q.get("start_cmd") or cfg["holdout"].get("start_cmd") or ""),
+                 **{k: _fmt(cfg["verify"].get(k) or "") for k in ("setup", "build", "test", "lint")})
+        p.write_text(SETTINGS_TEMPLATE.format(**v), encoding="utf-8")
+        if c.get("models") or "yolo" in c:  # one source of truth from now on
+            c.pop("models", None); c.pop("yolo", None)
+            sp = state_path(root, CONTROLS)
+            if sp.exists():
+                sp.write_text(json.dumps(c, indent=2), encoding="utf-8")
+    gi = root / ".gitignore"
+    try:
+        have = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
+        if SETTINGS_REL not in [l.strip().lstrip("/") for l in have]:
+            with gi.open("a", encoding="utf-8") as f:
+                f.write(("" if not have or have[-1] == "" else "\n") + f"# personal AI-native SDLC settings\n{SETTINGS_REL}\n")
+    except OSError:
+        pass
+    return p
 
 
 # ---------------------------------------------------------------- run controls (set by the human on the board)
@@ -145,7 +375,17 @@ def read_controls(root: Path) -> dict:
 
 
 def write_controls(root: Path, by: str = "", **changes) -> dict:
-    """Merge changes into .sdlc/state/controls.json (atomic). Only the human sets these: the board, or a terminal."""
+    """The board's YOLO switch and model picks go into sdlc.yaml (one source of truth); anything else into
+    .sdlc/state/controls.json. Only a person sets these: the board, a terminal, or Claude when asked in the chat."""
+    to_yaml = {}
+    if "yolo" in changes:
+        to_yaml["yolo"] = bool(changes.pop("yolo"))
+    for phase, model in (changes.pop("models", None) or {}).items():
+        if phase in PHASE_KEYS:
+            to_yaml[f"models.{phase}"] = model or _get(_base_config(root), PHASE_KEYS[phase][0]) or ""
+    if to_yaml:
+        update_settings(root, to_yaml)
+        audit(root, "settings", **to_yaml, by=by or os.environ.get("USER") or os.environ.get("USERNAME") or "human")
     c = read_controls(root)
     for k, v in changes.items():
         if k == "models":
@@ -166,22 +406,21 @@ def write_controls(root: Path, by: str = "", **changes) -> dict:
     tmp.write_text(json.dumps(c, indent=2), encoding="utf-8")
     os.replace(tmp, p)
     audit(root, "controls", **{k: v for k, v in changes.items()}, by=c["updated_by"])
-    return c
+    return {**c, "yolo": yolo(root)}
 
 
 def yolo(root: Path) -> bool:
-    """YOLO: the human switched approvals off for this project. Never covers pushes to main or production deploys."""
-    return bool(read_controls(root).get("yolo"))
+    """YOLO: the person switched approvals off for this project. Never covers pushes to main or production deploys."""
+    s = read_settings(root)
+    return bool(s["yolo"]) if "yolo" in s else bool(read_controls(root).get("yolo"))
 
 
 def phase_models(root: Path, cfg: dict | None = None) -> list[dict]:
     """Each phase with the model it runs on now, its config default, and whether the board overrides it."""
     cfg = cfg or load_config(root)
-    try:
-        base = _merge(DEFAULTS, json.loads((root / CONFIG_REL).read_text(encoding="utf-8")))
-    except Exception:
-        base = DEFAULTS
-    over = read_controls(root).get("models") or {}
+    base = _base_config(root)
+    over = {**(read_controls(root).get("models") or {}), **(read_settings(root).get("models") or {})}
+    over = {p: m for p, m in over.items() if m and m != _get(base, PHASE_KEYS.get(p, [""])[0])}
     return [{"phase": p, "label": label, "model": _get(cfg, keys[0]) or "", "default": _get(base, keys[0]) or "",
              "override": over.get(p, "")} for p, label, keys in PHASES]
 

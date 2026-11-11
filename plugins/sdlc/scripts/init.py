@@ -120,6 +120,16 @@ def main() -> None:
             f.write(("\n" if have and have[-1] else "") + "# added by sdlc init\n" + "\n".join(missing) + "\n")
         created.append(".gitignore (+" + ", ".join(missing) + ")")
 
+    # sdlc.yaml: the one file a person edits (YOLO, models per phase, team size, ports, commands), filled with the
+    # values above. Personal, so it goes in .gitignore.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from sdlc_core import SETTINGS_REL, ensure_settings
+    if (root / SETTINGS_REL).exists():
+        skipped.append(SETTINGS_REL)
+    else:
+        ensure_settings(root)
+        created.append(SETTINGS_REL)
+
     print(json.dumps({"created": created, "skipped_existing": skipped}, indent=2))
 
 

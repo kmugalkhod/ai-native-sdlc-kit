@@ -1047,7 +1047,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.root:
             return {}
         c = read_controls(self.root)
-        return {"yolo": bool(c.get("yolo")), "models": phase_models(self.root), "choices": load_config(self.root).get("model_choices") or [],
+        return {"yolo": yolo(self.root), "models": phase_models(self.root), "choices": load_config(self.root).get("model_choices") or [],
                 "updated_by": c.get("updated_by", ""), "updated_at": c.get("updated_at", "")}
 
     def review_summary(self) -> dict:
@@ -1169,8 +1169,10 @@ def main() -> None:
     port = a.port
     if not port:
         try:
-            from sdlc_core import find_root, load_config
+            from sdlc_core import ensure_settings, find_root, load_config
             root = find_root()
+            if root:
+                ensure_settings(root)  # sdlc.yaml: the one settings file (ports, models, YOLO, commands)
             port = load_config(root)["team"]["board_port"] if root else 8765
         except Exception:
             port = 8765
@@ -1192,7 +1194,7 @@ def main() -> None:
                 print(f"team board: http://{a.host}:{port}   (already running)", flush=True)
                 return
         except Exception:
-            sys.exit(f"port {port} is taken by another program; pass --port N (or set team.board_port)")
+            sys.exit(f"port {port} is taken by another program; set ports.board in sdlc.yaml (or pass --port N)")
     print(f"team board: http://{a.host}:{port}   (db {Handler.board.path})", flush=True)
     try:
         srv.serve_forever()

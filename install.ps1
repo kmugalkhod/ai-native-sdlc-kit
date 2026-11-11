@@ -30,6 +30,13 @@ Write-Host "==> Adding marketplace from $Dest"
 Write-Host "==> Installing $Plugin@$Market (scope: $Scope)"
 & claude plugin install "$Plugin@$Market" --scope $Scope
 
+# let sessions read the kit's own stage files without a prompt (and never edit them)
+if ($py) {
+  $settings = if ($Scope -eq "user") { Join-Path $HOME ".claude\settings.json" } else { Join-Path (Get-Location) ".claude\settings.local.json" }
+  & $py.Source (Join-Path $Dest "plugins\sdlc\scripts\kit_access.py") --dir $Dest --settings $settings
+  if ($LASTEXITCODE -ne 0) { Write-Warning "could not update $settings; start sessions with: claude --add-dir $Dest" }
+}
+
 Write-Host ""
 Write-Host "Next:"
 Write-Host "  1. Sign in once:      claude auth login   (Claude Pro/Max/Team) - or ANTHROPIC_API_KEY / Bedrock vars"

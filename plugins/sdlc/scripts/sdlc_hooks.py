@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sdlc_core import audit, find_root, git, load_config, matches_any, read_state, rel_to_root  # noqa: E402
+from sdlc_core import SETTINGS_REL, audit, find_root, git, load_config, matches_any, read_state, rel_to_root  # noqa: E402
 
 # Repo files the agent must never change itself: its own gates, state and audit trail, and what humans own.
 SELF_PROTECTED = [".sdlc/config.json", ".sdlc/state/**", ".sdlc/bin/**", ".sdlc/audit.jsonl", "sdlc/MISSION.md",
@@ -81,6 +81,12 @@ def fix_mode(root: Path) -> dict | None:
 
 
 # ---------------------------------------------------------------- holdout fence
+def on_own(payload: dict) -> bool:
+    """An agent working on its own: a team member (SDLC_AGENT, set by the team lead) or a subagent. The main session
+    the person talks to is not: it may change settings when the person asks."""
+    return bool(os.environ.get("SDLC_AGENT") or payload.get("agent_type"))
+
+
 def holdout_ok(payload: dict) -> bool:
     """Only the holdout writer / verifier see the scenarios: launched with SDLC_HOLDOUT_ACCESS=1 by the pipeline,
     or a subagent of that type."""
@@ -178,6 +184,9 @@ def pre_edit(root: Path, cfg: dict, payload: dict) -> None:
     hit = matches_any(rel, SELF_PROTECTED)
     if hit:
         block(root, f"{rel} is a governance file (matches {hit}). A human edits it by hand; ask them.", path=rel)
+    if rel == SETTINGS_REL and on_own(payload):
+        block(root, f"{SETTINGS_REL} holds the person's settings (YOLO, models, ports). Agents working on their own "
+                    "don't change it; the person does, or the main session when they ask for it.", path=rel)
 
     hit = matches_any(rel, cfg.get("protected_paths", []))
     if hit:
@@ -257,11 +266,14 @@ def pre_bash(root: Path, cfg: dict, payload: dict) -> None:
 
     # 2b. Human-only board actions: an agent session (SDLC_AGENT set by the team lead) cannot approve a design,
     #     even by clearing the variable inline.
-    if os.environ.get("SDLC_AGENT") and re.search(
+    if on_own(payload) and re.search(
             r"board\.py\s+(design-(approve|changes)|resume)\b|gate\.py\s+(decide|yolo\s+(on|off)|models\s+\S+=)"
             r"|team\.py\s+architecture-(approve|changes)\b|/api/(controls|review/decide|design|resume)\b", cmd):
         block(root, "Only the human approves, resumes, or switches YOLO and models. Ask them on the board instead.",
               command=cmd)
+    if on_own(payload) and re.search(r"(^|[\s/'\"])" + re.escape(SETTINGS_REL) + r"\b", cmd) and (
+            WRITE_VERB_RE.search(cmd) or REDIRECT_RE.search(cmd) or re.search(r"\b(sed|perl)\s+-\w*i", cmd)):
+        block(root, f"{SETTINGS_REL} holds the person's settings; agents working on their own don't change it.", command=cmd)
 
     # 3. No direct push to protected branches: everything the agent writes arrives as a PR.
     protected = set(cfg.get("protected_branches", []))

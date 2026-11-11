@@ -50,13 +50,54 @@ The plugin and every script call the `claude` CLI, so they use whatever Claude C
 Notes:
 - With a subscription, headless runs count against your plan's usage limits instead of API billing; the `cost $` the scripts print is an estimate.
 - A subscription token belongs to the person who created it — fine for your own repos; use an API key for team-shared CI.
-- Models are set per stage in `.sdlc/config.json → models` (default `sonnet`). On a Max plan you can set e.g. `"plan": "opus"`; on Bedrock-only Sonnet/Haiku setups leave the defaults.
+- Models are set per phase in `sdlc.yaml` (default `sonnet`, architect `opus`). On Bedrock-only Sonnet/Haiku setups set `architect: sonnet`.
 
 ### 3. Set up a repo (once per repo)
 ```bash
 cd your-app-repo && claude
 ```
 then run `/sdlc:init github` (or `gitlab` / `none`) and commit what it creates.
+
+`none`, `github` or `gitlab` only decides whether init also adds CI files: `github` adds four GitHub Actions workflows
+(AI review on every pull request, the loop run from the Actions tab, an hourly monitor, nightly agent evals), `gitlab`
+the same as one GitLab CI file, `none` nothing. Everything else is the same. Run init again later to add CI.
+
+### 4. Settings: one file, `sdlc.yaml`
+Init creates `sdlc.yaml` in the project root, filled in with what it detected. It is the only file you need to edit:
+
+```yaml
+yolo: false            # true = no approval stops (pushes to main and production deploys still ask)
+
+models:                # haiku | sonnet | opus, per phase
+  spec: sonnet
+  architect: opus
+  plan: sonnet
+  design: sonnet
+  build: sonnet        # writing the code
+  qa: sonnet           # testing in the browser
+  review: sonnet       # reviewers, gates, triage, evals
+
+team:
+  developers: 2        # used by /sdlc:loop --team
+  qa_agents: 1
+
+ports:                 # give each copy of a project its own, to run several side by side
+  board: 8765
+  holdout: 8650
+  qa: 8600
+
+commands:
+  setup: python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt
+  test: .venv/bin/python -m pytest -q
+  start: ".venv/bin/uvicorn app.main:app --port {port}"   # starts the app for QA
+```
+
+- **Three ways to change it**, all the same file: edit it by hand; use the board (YOLO switch, model sliders); or ask
+  Claude in the chat ("use haiku for build", "switch YOLO on", "put the board on port 8766").
+- Changes apply to the next stage or agent that starts.
+- It is personal: init adds it to `.gitignore`, so your YOLO or model choice never changes a teammate's runs.
+  The team's shared baseline stays in `.sdlc/config.json` (advanced options; human-owned).
+- Agents working on their own (team members, helper agents) cannot change it; hooks block them.
 
 ## Quick start — one command
 
@@ -234,17 +275,17 @@ from its intent, long before any plan:
   records it with `gate.py decide`). Whichever comes first ends the wait; nothing asks twice.
 - **YOLO** switch (top right): no approvals are asked from then on, including what is waiting right now — the
   architecture and designs are approved, a stuck task goes back to the team once with a "decide yourself" note.
-  Pushes to main and production deploys keep their own human gates. Only a human switches it (the board, or
-  `gate.py yolo on|off` in your terminal); agents are blocked from it.
+  Pushes to main and production deploys keep their own human gates. Only the person switches it (the board,
+  `yolo:` in `sdlc.yaml`, or by asking Claude in the chat); agents working on their own are blocked from it.
 - **Models per phase** (the sliders icon): Intent & spec, Architecture, Plan, Design, Build, QA, Review & gates —
-  each `haiku` / `sonnet` / `opus` (the list is `model_choices` in config), or "all phases" in one click. Stored in
-  `.sdlc/state/controls.json`, layered over `.sdlc/config.json` (which stays untouched); new agent runs pick it up
-  at once. Same from a terminal: `gate.py models all=haiku architect=opus`.
+  each `haiku` / `sonnet` / `opus` (the list is `model_choices` in config), or "all phases" in one click. Written to
+  `models:` in `sdlc.yaml`; new agent runs pick it up at once. Every phase follows it: in single-agent mode, a phase
+  whose model differs from the chat session's runs in a helper agent on that model.
 - **Runs** picker: the live run and every earlier one. A finished run's board is saved to
   `.sdlc/state/history/<change>.json` when the board moves on (a finished board is archived automatically when the
   next change is planned), and stays readable there.
 
-**Configure per project** (`.sdlc/config.json`, human-owned):
+**Advanced team options** (`.sdlc/config.json`, human-owned; YOLO, models, team size, ports and commands are in `sdlc.yaml`):
 
 ```json
 "team": {
@@ -380,7 +421,7 @@ comes with its fix; `--fix` does the safe ones. `loop.py` runs it first and refu
 
 ## Models
 
-Per-stage models live in `.sdlc/config.json → models` (defaults `sonnet`; researcher agent `haiku`). Works on a Claude subscription, the Claude API, or Bedrock with only Sonnet + Haiku. Switching a stage to `opus` is config only — no code change. Auth setup: see Install step 2.
+Per-phase models live in `sdlc.yaml → models` (defaults `sonnet`, architect `opus`; researcher agent `haiku`). Works on a Claude subscription, the Claude API, or Bedrock with only Sonnet + Haiku. Switching a stage to `opus` is config only — no code change. Auth setup: see Install step 2.
 
 ## Layout
 
