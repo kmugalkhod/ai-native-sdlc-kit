@@ -27,6 +27,24 @@ jobs:
           git config --global init.defaultBranch main
       - name: config commands work on this OS (real npm + venv)
         run: python tests/test_portable.py
+      - name: architecture (Mermaid to draw.io export, human approval gate)
+        run: python tests/test_arch.py
+      - name: team mode runs the architect before planning
+        run: python tests/test_team_architect.py
+      - name: review room (documents, versions, chat with the agent, approve / resume)
+        run: python tests/test_review.py
+      - name: run controls (one approval point, YOLO, models per phase, runs history)
+        run: python tests/test_controls.py
+      - name: settings file (sdlc.yaml created, drives config, board writes it, agents can't change it)
+        run: python tests/test_settings.py
+      - name: board (agent cards from hooks, Needs-you inbox, messages to the lead)
+        run: python tests/test_board_ui.py
+      - name: board setup screens, per-gate auto approval, start and stop a run
+        run: python tests/test_board_setup.py
+      - name: board messages reach teammates (hook while working, a reply run when idle, the lead relays in agent teams)
+        run: python tests/test_agent_mail.py
+      - name: Docker Sandbox mode (stand-in sbx; sync in and out, board calls from a VM, blocked sites)
+        run: python tests/test_sandbox.py
       - name: agent-team lead (scripted teammates, design gate, QA fail, restart)
         run: python tests/test_teamlead.py
       - name: rebalancing (an idle developer takes untouched work)

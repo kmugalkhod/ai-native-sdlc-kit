@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sdlc_core import audit, find_root, git, load_config, matches_any, read_state, rel_to_root  # noqa: E402
+from sdlc_core import SETTINGS_REL, audit, find_root, git, load_config, matches_any, read_state, rel_to_root  # noqa: E402
 
 # Repo files the agent must never change itself: its own gates, state and audit trail, and what humans own.
 SELF_PROTECTED = [".sdlc/config.json", ".sdlc/state/**", ".sdlc/bin/**", ".sdlc/audit.jsonl", "sdlc/MISSION.md",
@@ -81,6 +81,12 @@ def fix_mode(root: Path) -> dict | None:
 
 
 # ---------------------------------------------------------------- holdout fence
+def on_own(payload: dict) -> bool:
+    """An agent working on its own: a team member (SDLC_AGENT, set by the team lead) or a subagent. The main session
+    the person talks to is not: it may change settings when the person asks."""
+    return bool(os.environ.get("SDLC_AGENT") or payload.get("agent_type"))
+
+
 def holdout_ok(payload: dict) -> bool:
     """Only the holdout writer / verifier see the scenarios: launched with SDLC_HOLDOUT_ACCESS=1 by the pipeline,
     or a subagent of that type."""
@@ -178,6 +184,9 @@ def pre_edit(root: Path, cfg: dict, payload: dict) -> None:
     hit = matches_any(rel, SELF_PROTECTED)
     if hit:
         block(root, f"{rel} is a governance file (matches {hit}). A human edits it by hand; ask them.", path=rel)
+    if rel == SETTINGS_REL and on_own(payload):
+        block(root, f"{SETTINGS_REL} holds the person's settings (YOLO, models, ports). Agents working on their own "
+                    "don't change it; the person does, or the main session when they ask for it.", path=rel)
 
     hit = matches_any(rel, cfg.get("protected_paths", []))
     if hit:
@@ -257,9 +266,14 @@ def pre_bash(root: Path, cfg: dict, payload: dict) -> None:
 
     # 2b. Human-only board actions: an agent session (SDLC_AGENT set by the team lead) cannot approve a design,
     #     even by clearing the variable inline.
-    if os.environ.get("SDLC_AGENT") and re.search(r"board\.py\s+(design-(approve|changes)|resume)\b", cmd):
-        block(root, "Only the human approves a design or resumes an escalated task. Ask them on the board instead.",
+    if on_own(payload) and re.search(
+            r"board\.py\s+(design-(approve|changes)|resume)\b|gate\.py\s+(decide|yolo\s+(on|off)|models\s+\S+=)"
+            r"|team\.py\s+architecture-(approve|changes)\b|/api/(controls|review/decide|design|resume)\b", cmd):
+        block(root, "Only the human approves, resumes, or switches YOLO and models. Ask them on the board instead.",
               command=cmd)
+    if on_own(payload) and re.search(r"(^|[\s/'\"])" + re.escape(SETTINGS_REL) + r"\b", cmd) and (
+            WRITE_VERB_RE.search(cmd) or REDIRECT_RE.search(cmd) or re.search(r"\b(sed|perl)\s+-\w*i", cmd)):
+        block(root, f"{SETTINGS_REL} holds the person's settings; agents working on their own don't change it.", command=cmd)
 
     # 3. No direct push to protected branches: everything the agent writes arrives as a PR.
     protected = set(cfg.get("protected_branches", []))
@@ -354,8 +368,123 @@ def activity(root: Path, cfg: dict, payload: dict) -> None:
         pass
 
 
+ATTENTION = "attention.json"  # .sdlc/state/: what the main session (the lead) is doing, for the board's agent cards
+
+
+def _clip(s: str, n: int = 110) -> str:
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _set_attention(root: Path, state: str, note: str) -> None:
+    p = root / ".sdlc" / "state" / ATTENTION
+    try:
+        cur = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except (OSError, ValueError):
+        cur = {}
+    cur["lead"] = {"state": state, "note": _clip(note), "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "since": cur.get("lead", {}).get("since") if cur.get("lead", {}).get("state") == state else time.time()}
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cur), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def attention(root: Path, cfg: dict, payload: dict, event: str) -> None:
+    """The main session's state for the board (Working / Needs you / Idle), and board messages to the lead.
+
+    Only the session the person talks to: team agents and subagents report through the board itself. On Stop,
+    messages sent to the lead from the board are handed over and Claude carries on with them instead of stopping."""
+    if on_own(payload) or not (root / ".sdlc").is_dir():
+        return
+    if event == "prompt":
+        _set_attention(root, "working", payload.get("prompt") or "Working")
+    elif event == "ask":  # AskUserQuestion: the session waits for an answer in the chat
+        qs = (payload.get("tool_input") or {}).get("questions") or []
+        q = qs[0].get("question") if qs and isinstance(qs[0], dict) else ""
+        _set_attention(root, "needs", "Asking: " + (q or "a question in the chat"))
+    elif event == "notify":
+        msg = payload.get("message") or ""
+        if payload.get("notification_type") == "idle_prompt" or re.search(r"waiting for your input", msg, re.I):
+            _set_attention(root, "idle", "Waiting for your next instruction")
+        else:
+            _set_attention(root, "needs", "Asking: " + (msg or "approve a step in the chat"))
+    elif event == "tool":  # a tool ran after a question or a permission prompt: it was answered
+        p = root / ".sdlc" / "state" / ATTENTION
+        try:
+            if json.loads(p.read_text(encoding="utf-8")).get("lead", {}).get("state") == "needs":
+                _set_attention(root, "working", "Continuing after your answer")
+        except (OSError, ValueError):
+            pass
+    elif event == "stop":
+        db = root / ".sdlc" / "state" / "board.db"
+        rows = []
+        if db.exists():
+            try:
+                from board import Board  # noqa: E402
+                rows = Board(db).inbox("lead", "lead")
+                rows = [r for r in rows if r.get("sender") == "human"]
+            except Exception:
+                rows = []
+        if rows:
+            _set_attention(root, "working", "Reading your messages from the board")
+            text = "\n".join(f"- #{r['id']}: {r['text']}" + (f" (about {r['item_key']})" if r.get("item_key") else "")
+                              for r in rows)
+            print(json.dumps({"decision": "block", "reason": "The person sent you these messages from the board:\n"
+                              + text + "\nAnswer each one on the board first (they read it there): python3 "
+                              ".sdlc/bin/board.py --as lead reply <id> \"...\" — then act on them and carry on."}))
+            return
+        _set_attention(root, "idle", "Finished: ready for the next instruction")
+
+
+def agent_mail(payload: dict, event: str) -> None:
+    """Messages on the board for a teammate the background lead started (SDLC_AGENT, SDLC_BOARD_DB): handed to it
+    after its next tool call, or when it is about to stop, so it answers without having to remember to look."""
+    agent, db = os.environ.get("SDLC_AGENT", ""), os.environ.get("SDLC_BOARD_DB", "")
+    if not agent or agent in ("lead", "human") or not db or not Path(db).is_file():
+        return
+    from board import MAIL_STAMP, Board  # noqa: E402
+    d = Path(db).parent
+    try:
+        stamp = (d / MAIL_STAMP).read_text(encoding="utf-8").strip()
+        (d / f"mail-seen-{agent}").write_text(stamp, encoding="utf-8")  # before reading: newer mail re-arms
+        rows = Board(Path(db)).inbox(agent, os.environ.get("SDLC_ROLE") or None)
+    except Exception:
+        return
+    if not rows:
+        return
+    lines = "\n".join(f"- #{r['id']} from {r['sender']}" + (f" about {r['item_key']}" if r.get("item_key") else "")
+                      + f": {r['text']}" for r in rows)
+    note = ("New messages for you on the team board:\n" + lines + "\nAnswer each one now — "
+            "`python3 .sdlc/bin/board.py reply <id> \"...\"` (the person reads the answer on the board) — act on it "
+            "if it changes your work, then carry on with your task.")
+    if event == "tool":
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}}))
+    else:
+        print(json.dumps({"decision": "block", "reason": note}))
+
+
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode.startswith("agent-mail-"):
+        try:
+            payload = json.load(sys.stdin)
+        except Exception:
+            payload = {}
+        agent_mail(payload, mode.rsplit("-", 1)[1])
+        sys.exit(0)
+    if mode.startswith("attention-"):
+        try:
+            payload = json.load(sys.stdin)
+        except Exception:
+            payload = {}
+        root = find_root(payload.get("cwd"))
+        if root:
+            attention(root, {}, payload, mode.split("-", 1)[1])
+        sys.exit(0)
     try:
         payload = json.load(sys.stdin)
     except Exception:

@@ -30,8 +30,27 @@ Write-Host "==> Adding marketplace from $Dest"
 Write-Host "==> Installing $Plugin@$Market (scope: $Scope)"
 & claude plugin install "$Plugin@$Market" --scope $Scope
 
+# let sessions read the kit's own stage files without a prompt (and never edit them)
+if ($py) {
+  $settings = if ($Scope -eq "user") { Join-Path $HOME ".claude\settings.json" } else { Join-Path (Get-Location) ".claude\settings.local.json" }
+  & $py.Source (Join-Path $Dest "plugins\sdlc\scripts\kit_access.py") --dir $Dest --settings $settings
+  if ($LASTEXITCODE -ne 0) { Write-Warning "could not update $settings; start sessions with: claude --add-dir $Dest" }
+}
+
+# the one command to start with: sdlc-hq (opens the team board for the repo you are in)
+if ($py) {
+  $bin = Join-Path $HOME ".local\bin"
+  New-Item -ItemType Directory -Force $bin | Out-Null
+  Set-Content -Encoding ASCII (Join-Path $bin "sdlc-hq.cmd") "@`"$($py.Source)`" `"$(Join-Path $Dest 'plugins\sdlc\scripts\hq.py')`" %*"
+  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  if (-not (($userPath -split ";") -contains $bin)) {
+    [Environment]::SetEnvironmentVariable("Path", "$bin;$userPath", "User")
+    Write-Host "==> Added the sdlc-hq command (open a new terminal for it)"
+  }
+}
+
 Write-Host ""
 Write-Host "Next:"
 Write-Host "  1. Sign in once:      claude auth login   (Claude Pro/Max/Team) - or ANTHROPIC_API_KEY / Bedrock vars"
-Write-Host "  2. Open your app:     mkdir my-app; cd my-app; claude"
-Write-Host "  3. Inside Claude:     /sdlc:loop <your idea>"
+Write-Host "  2. In your app repo:  sdlc-hq     the board opens: pick the team, press Start team"
+Write-Host "     (or, in Claude Code: /sdlc:loop <your idea>)"

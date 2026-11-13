@@ -10,7 +10,8 @@ agent's config; control bands close the loop by writing the next `intent.md`.
 ```bash
 claude plugin marketplace add kmugalkhod/ai-native-sdlc-kit && claude plugin install sdlc@ai-native-sdlc
 ```
-Then in any folder: `claude` → `/sdlc:loop <your idea>`.
+Then in your app's git repo: `sdlc-hq` (added by `bash install.sh`). The board opens: pick the team, press **Start team**.
+Or, in Claude Code: `/sdlc:loop <your idea>`.
 
 ![The AI-native SDLC loop](docs/loop-diagram.png)
 
@@ -50,7 +51,7 @@ The plugin and every script call the `claude` CLI, so they use whatever Claude C
 Notes:
 - With a subscription, headless runs count against your plan's usage limits instead of API billing; the `cost $` the scripts print is an estimate.
 - A subscription token belongs to the person who created it — fine for your own repos; use an API key for team-shared CI.
-- Models are set per stage in `.sdlc/config.json → models` (default `sonnet`). On a Max plan you can set e.g. `"plan": "opus"`; on Bedrock-only Sonnet/Haiku setups leave the defaults.
+- Models are set per phase in `sdlc.yaml` (default `sonnet`, architect `opus`). On Bedrock-only Sonnet/Haiku setups set `architect: sonnet`.
 
 ### 3. Set up a repo (once per repo)
 ```bash
@@ -58,8 +59,59 @@ cd your-app-repo && claude
 ```
 then run `/sdlc:init github` (or `gitlab` / `none`) and commit what it creates.
 
+`none`, `github` or `gitlab` only decides whether init also adds CI files: `github` adds four GitHub Actions workflows
+(AI review on every pull request, the loop run from the Actions tab, an hourly monitor, nightly agent evals), `gitlab`
+the same as one GitLab CI file, `none` nothing. Everything else is the same. Run init again later to add CI.
+
+### 4. Settings: one file, `sdlc.yaml`
+Init creates `sdlc.yaml` in the project root, filled in with what it detected. It is the only file you need to edit:
+
+```yaml
+yolo: false            # true = no approval stops (pushes to main and production deploys still ask)
+
+models:                # haiku | sonnet | opus, per phase
+  spec: sonnet
+  architect: opus
+  plan: sonnet
+  design: sonnet
+  build: sonnet        # writing the code
+  qa: sonnet           # testing in the browser
+  review: sonnet       # reviewers, gates, triage, evals
+
+team:
+  developers: 2        # used by /sdlc:loop --team
+  qa_agents: 1
+
+ports:                 # give each copy of a project its own, to run several side by side
+  board: 8765
+  holdout: 8650
+  qa: 8600
+
+commands:
+  setup: python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt
+  test: .venv/bin/python -m pytest -q
+  start: ".venv/bin/uvicorn app.main:app --port {port}"   # starts the app for QA
+```
+
+- **Three ways to change it**, all the same file: edit it by hand; use the board (YOLO switch, model sliders); or ask
+  Claude in the chat ("use haiku for build", "switch YOLO on", "put the board on port 8766").
+- Changes apply to the next stage or agent that starts.
+- It is personal: init adds it to `.gitignore`, so your YOLO or model choice never changes a teammate's runs.
+  The team's shared baseline stays in `.sdlc/config.json` (advanced options; human-owned).
+- Agents working on their own (team members, helper agents) cannot change it; hooks block them.
+
 ## Quick start — one command
 
+**From the board (simplest):**
+```bash
+cd my-app && sdlc-hq
+```
+The first time, it sets the repo up and the board opens on **Welcome**: lead, how many developers and QA agents
+(and their models), Local or Docker Sandbox, and how much the team asks you — one screen, **Create team**. If
+something is missing on your machine, a checklist shows it with the command that fixes it. Then **Start team**,
+describe the feature, and watch. Anything waiting on you shows under **Needs you**; ⚙ changes the team later.
+
+**From the chat:**
 ```bash
 mkdir my-app && cd my-app && claude
 ```
@@ -78,6 +130,8 @@ for the next feature — that's the loop. Add `--auto` to let the gatekeeper age
                              # PO sets Status: accepted in intent.md, commits
 /sdlc:spec claim-status      # requirements+design, policy skills applied, concerns flagged
                              # PO resolves concerns, sets Status: accepted
+/sdlc:architect claim-status # new product / new component: ARCHITECTURE.md + Mermaid + ADRs + draw.io;
+                             # a human approves (skipped when the architecture doesn't change)
 /sdlc:plan claim-status      # plan mode: files, order, tests, risks → plan.md; engineer accepts
 /sdlc:build claim-status     # implement + verify until green; plan.md kept in sync; verifier agent
 /sdlc:review claim-status    # 3 parallel passes (bugs/security/compliance) → review.md
@@ -86,6 +140,39 @@ for the next feature — that's the loop. Add `--auto` to let the gatekeeper age
 ```
 Also: `/sdlc:bugfix` (failing-test-first + test lock), `/sdlc:triage` (incident → intent.md),
 `/sdlc:learn` (repeat mistake → CLAUDE.md), `/sdlc:evals run|add`.
+
+### Architecture (before the plan)
+For a new product, or a change that adds a component, data store, queue, external service, public API or deployment
+unit, the `architect` agent writes `sdlc/ARCHITECTURE.md` before anything is planned. It contains:
+- context and a Mermaid diagram
+- components, data, key flows and quality targets (latency, volume)
+- security and configuration
+- links to the decision records in `sdlc/adr/NNNN-*.md`, each with the options considered and when to revisit
+
+`python .sdlc/bin/arch_export.py` turns the diagram into three files:
+- `sdlc/architecture.svg` and `.png`: the picture you review, with a title, colour by role (users and external
+  systems, services, background jobs, data stores, queues) and a legend
+- `sdlc/architecture.drawio`: the same layout, editable in diagrams.net or the draw.io VS Code extension, with groups
+  as containers
+
+The layout uses Graphviz when it is installed (`winget install graphviz`), which gives the tidiest result; `doctor`
+tells you when it is missing. Without it, the export uses a built-in layout. GitHub renders the Mermaid diagram as it
+is. The architect agent runs on Opus.
+
+A human always approves it, even with `--auto`. After that:
+- `pipeline.py` escalates and `team.py prepare` refuses while it is `Status: proposed`.
+- The planner and every developer build within it.
+- The gatekeeper and the compliance reviewer flag a plan or diff that adds something the architecture doesn't have.
+
+Small changes skip the step.
+
+Team runs (`/sdlc:team`, `team.py run`) do the same. Before the first plan of a change, the architect runs and the
+team waits for you. In Agent Teams mode the lead asks you; in background mode the run waits until you decide:
+- approve: `python .sdlc/bin/team.py architecture-approve <change> "note"`
+- ask for changes: `python .sdlc/bin/team.py architecture-changes <change> "what to change"`
+
+Set `team.architect.mode` to `off` to skip the architect, and `team.models.architect` to choose its model (default
+`opus`).
 
 ## Playbook → kit
 
@@ -165,6 +252,21 @@ python3 .sdlc/bin/team.py status
 Commands in `.sdlc/config.json` are made portable at run time: `npm --prefix DIR install` runs inside `DIR`, and
 `.venv/bin/…` becomes `.venv\Scripts\…` on Windows — no per-OS config.
 
+**Sandbox mode (`team.mode: sandbox` in sdlc.yaml, or the board's setup).** Each developer and QA teammate runs in
+its own [Docker Sandbox](https://docs.docker.com/ai/sandboxes/) — a small VM with its own clone of the repo — so it
+works with no permission prompts and cannot touch the rest of the machine. Needs `sbx` (macOS 14+ on Apple silicon,
+Windows 11, Ubuntu 24.04+), `sbx login` and `sbx policy init balanced` once. The lead, the board, the integration
+branch and every merge stay on this machine:
+- before a run, the agent's worktree here (its branch) goes into its sandbox's clone; after the run, the sandbox's
+  commits come back into that worktree (`git fetch sandbox-<name>`), so merges and QA work as in local mode;
+- `board.py` in the VM sends its commands to the board server's **agent port** (`team.sandbox.agent_port`, with a
+  per-project token). The board's own port — approvals, settings, Start — is never opened to sandboxes;
+- QA apps the lead starts and the design preview are reached at `host.docker.internal:<port>`;
+- a sandbox asking for a site its policy blocks shows up in the board's **Needs you** inbox: Allow or Keep blocked.
+
+Runs in Background mode only (`team.py run`); the helper and designer stay on this machine (`team.sandbox.roles`).
+`python3 .sdlc/bin/sandbox.py status` lists the sandboxes; `sandbox.py rm` removes them.
+
 **Designer (UI changes only).** When any task changes what users see, the breakdown adds **D-1 Design**. A
 designer agent, in its own worktree, uses the [impeccable](https://impeccable.style) skill:
 - *greenfield* (no UI yet): `init` → PRODUCT.md, a new direction → **DESIGN.md**, `shape` each screen;
@@ -181,7 +283,35 @@ the designer. Install impeccable once: `/plugin marketplace add pbakaus/impeccab
 card, epic/story/task tree with progress, search across everything, filters by story and agent, task detail with
 full history, the team's chat and activity feed, and a box to message the agents.
 
-**Configure per project** (`.sdlc/config.json`, human-owned):
+**The Review tab** (same page, badge = what waits for you): every document the team wrote for the change —
+architecture, ADRs, intent, spec, plan, designs, escalations — rendered on the left with its git versions (lines a
+version added are highlighted), and a chat on the right with the agent that wrote it. Select text to quote it in a
+question. The agent answers in its own resumed session (the architect on Opus). While the architecture is still
+proposed, the architect can revise it from the chat; accepted documents are questions only. The **Approve / Request
+changes / Resume** buttons there run the same commands as above (`architecture-approve`, `design-approve`,
+`resume`), so the running team picks the decision up. Clicking a waiting card, the "needs you" pill or a banner opens
+it. Everything agents write is shown as escaped text: no agent can put script on the page.
+
+**The board is the control room for the whole run.** `/sdlc:loop` starts it in step 0, so a new run is visible
+from its intent, long before any plan:
+- **Stages** across the top — Intent · Spec · Architecture · Plan · Design · Build · QA · Review · Done — each done,
+  in progress, skipped, or *waiting for you* (click it to open that document in Review).
+- **One approval point.** Every gate (intent, spec, architecture, plan, design, escalations, review) waits in
+  `gate.py ask`; you answer once — Approve / Request changes / Stop in the Review tab, or in the chat (the session
+  records it with `gate.py decide`). Whichever comes first ends the wait; nothing asks twice.
+- **YOLO** switch (top right): no approvals are asked from then on, including what is waiting right now — the
+  architecture and designs are approved, a stuck task goes back to the team once with a "decide yourself" note.
+  Pushes to main and production deploys keep their own human gates. Only the person switches it (the board,
+  `yolo:` in `sdlc.yaml`, or by asking Claude in the chat); agents working on their own are blocked from it.
+- **Models per phase** (the sliders icon): Intent & spec, Architecture, Plan, Design, Build, QA, Review & gates —
+  each `haiku` / `sonnet` / `opus` (the list is `model_choices` in config), or "all phases" in one click. Written to
+  `models:` in `sdlc.yaml`; new agent runs pick it up at once. Every phase follows it: in single-agent mode, a phase
+  whose model differs from the chat session's runs in a helper agent on that model.
+- **Runs** picker: the live run and every earlier one. A finished run's board is saved to
+  `.sdlc/state/history/<change>.json` when the board moves on (a finished board is archived automatically when the
+  next change is planned), and stays readable there.
+
+**Advanced team options** (`.sdlc/config.json`, human-owned; YOLO, models, team size, ports and commands are in `sdlc.yaml`):
 
 ```json
 "team": {
@@ -317,7 +447,7 @@ comes with its fix; `--fix` does the safe ones. `loop.py` runs it first and refu
 
 ## Models
 
-Per-stage models live in `.sdlc/config.json → models` (defaults `sonnet`; researcher agent `haiku`). Works on a Claude subscription, the Claude API, or Bedrock with only Sonnet + Haiku. Switching a stage to `opus` is config only — no code change. Auth setup: see Install step 2.
+Per-phase models live in `sdlc.yaml → models` (defaults `sonnet`, architect `opus`; researcher agent `haiku`). Works on a Claude subscription, the Claude API, or Bedrock with only Sonnet + Haiku. Switching a stage to `opus` is config only — no code change. Auth setup: see Install step 2.
 
 ## Layout
 
@@ -325,11 +455,12 @@ Per-stage models live in `.sdlc/config.json → models` (defaults `sonnet`; rese
 .claude-plugin/marketplace.json
 plugins/sdlc/
   .claude-plugin/plugin.json
-  skills/      init loop intent spec design plan build bugfix review babysit triage status learn evals team board sdlc-artifacts
-  agents/      researcher verifier simplifier bug-reviewer security-reviewer compliance-reviewer gatekeeper designer
+  skills/      init loop intent spec architect design plan build bugfix review babysit triage status learn evals team board sdlc-artifacts
+  agents/      researcher verifier simplifier bug-reviewer security-reviewer compliance-reviewer gatekeeper designer architect
+               developer qa holdout-writer holdout-verifier
   hooks/       hooks.json run.sh
   scripts/     sdlc_core.py sdlc_hooks.py sdlc.py pipeline.py loop.py evals.py monitor.py init.py
-               team.py board.py board_server.py trackers.py
+               team.py board.py board_server.py review.py trackers.py arch_export.py merge_gate.py doctor.py ...
   templates/   CLAUDE.md REVIEW.md .sdlc/ sdlc/ evals/ .claude/ .github/ .gitlab/ examples/
 ```
 

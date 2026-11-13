@@ -176,6 +176,10 @@ def run_checks(root: Path, need_claude: bool = False, fix: bool = False) -> list
         except sqlite3.Error as e:
             add(_check("board", "fail", f"board.db: {e}", "close other board servers, then try again"))
     dirty = git(root, "status", "--porcelain", "--untracked-files=no")
+    dot = shutil.which("dot")
+    add(_check("diagram layout", "ok" if dot else "warn", "Graphviz" if dot else "built-in layout (readable, less tidy)",
+               "" if dot else "for the tidiest architecture diagrams: winget install graphviz / brew install graphviz / "
+               "apt install graphviz"))
     add(_check("working tree", "ok" if not dirty else "warn", "clean" if not dirty else "uncommitted changes",
                "" if not dirty else "commit or stash them: the out-of-the-loop runner skips ticks on a dirty tree"))
     free = shutil.disk_usage(root).free / 2**30

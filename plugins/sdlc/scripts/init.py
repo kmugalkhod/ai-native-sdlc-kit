@@ -19,8 +19,9 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parent.parent
 TEMPLATES = PLUGIN / "templates"
 BIN_FILES = ["sdlc_core.py", "sdlc.py", "pipeline.py", "evals.py", "monitor.py", "loop.py",
-             "board.py", "team.py", "trackers.py", "board_server.py", "why_slow.py", "merge_gate.py", "doctor.py", "cost_report.py",
-             "mutate.py", "notify.py", "supervisor.py", "manager.py", "schedule.py"]
+             "board.py", "team.py", "trackers.py", "board_server.py", "sandbox.py", "why_slow.py", "merge_gate.py", "doctor.py", "cost_report.py",
+             "mutate.py", "notify.py", "supervisor.py", "manager.py", "schedule.py", "arch_export.py",
+             "review.py", "review_page.py", "gate.py"]
 CI_FILES = {
     "github": [".github/workflows/agent-evals.yml", ".github/workflows/claude-review.yml",
                ".github/workflows/sdlc-loop.yml", ".github/workflows/sdlc-monitor.yml"],
@@ -118,6 +119,16 @@ def main() -> None:
         with open(gi, "a", encoding="utf-8") as f:
             f.write(("\n" if have and have[-1] else "") + "# added by sdlc init\n" + "\n".join(missing) + "\n")
         created.append(".gitignore (+" + ", ".join(missing) + ")")
+
+    # sdlc.yaml: the one file a person edits (YOLO, models per phase, team size, ports, commands), filled with the
+    # values above. Personal, so it goes in .gitignore.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from sdlc_core import SETTINGS_REL, ensure_settings
+    if (root / SETTINGS_REL).exists():
+        skipped.append(SETTINGS_REL)
+    else:
+        ensure_settings(root)
+        created.append(SETTINGS_REL)
 
     print(json.dumps({"created": created, "skipped_existing": skipped}, indent=2))
 

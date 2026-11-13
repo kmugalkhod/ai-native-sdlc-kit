@@ -43,8 +43,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from board import Board, STATUS_LABEL  # noqa: E402
-from sdlc_core import (audit, changes, find_root, git, header_field, load_config, matches_any,  # noqa: E402
-                       portable_cmd, setup_signature, utcnow)
+from sdlc_core import (architecture_problem, audit, changes, find_root, git, header_field, load_config, matches_any,  # noqa: E402
+                       portable_cmd, setup_signature, utcnow, yolo)
+import sandbox as SB  # noqa: E402
 import trackers  # noqa: E402
 
 BOARD_CLI = "python3 .sdlc/bin/board.py"
@@ -121,10 +122,13 @@ class AgentRun:
 
     def __init__(self, board: Board, name: str, cwd: Path, prompt: str, model: str, tools: list[str],
                  item_key: str | None, timeout_min: int, mcp: dict | None = None, extra_env: dict | None = None,
-                 add_dirs: list[str] | None = None, plugin_dir: str | list | None = None, stall_min: float = 12):
+                 add_dirs: list[str] | None = None, plugin_dir: str | list | None = None, stall_min: float = 12,
+                 sandbox: dict | None = None):
         self.b, self.name, self.cwd, self.item_key = board, name, cwd, item_key
+        self.sandbox, self.mcp, self.extra_env = sandbox, mcp, dict(extra_env or {})  # sandbox: {"root", "cfg"}
         self.prompt = prompt
-        self.cmd = ["claude", "-p", "--model", model, "--output-format", "stream-json", "--verbose",
+        self.cmd = [*(json.loads(os.environ["SDLC_CLAUDE_CMD"]) if os.environ.get("SDLC_CLAUDE_CMD") else ["claude"]),
+                    "-p", "--model", model, "--output-format", "stream-json", "--verbose",
                     "--permission-mode", "acceptEdits", "--allowedTools", *tools,
                     "--disallowedTools", "Bash(git push*)"]
         if mcp:
@@ -158,6 +162,34 @@ class AgentRun:
             return f"tracker: {n.split('__')[-1]}"
         return None
 
+    def sandbox_cmd(self) -> tuple[list[str], str]:
+        """team.mode: sandbox — bring the agent's sandbox up to date with its worktree here, and the command that runs
+        the same claude session inside it. Raises RuntimeError with what went wrong."""
+        root, cfg = self.sandbox["root"], self.sandbox["cfg"]
+        self.b.upsert_agent(self.name, activity="sandbox: syncing")
+        problem = SB.ensure(root, cfg, self.name)
+        wd = "" if problem else SB.workdir(root, cfg, self.name)
+        if not problem and not wd:
+            problem = (f"could not find the repository clone inside sandbox {SB.name(root, self.name)}; "
+                       "set team.sandbox.workdir in .sdlc/config.json")
+        problem = problem or SB.sync_in(root, self.name, self.cwd, wd)
+        if problem:
+            raise RuntimeError(problem)
+        self.sandbox["wd"] = wd
+        self.prompt = SB.for_sandbox(self.prompt).replace(str(self.cwd), wd)
+        return SB.exec_cmd(root, self.name, SB.claude_argv(self.cmd, self.mcp),
+                           env=SB.env_file(root, self.name, self.extra_env), interactive=True, wd=wd), wd
+
+    def sandbox_back(self) -> None:
+        """After the run: the sandbox's commits come back to the agent's worktree here (also after a failed run:
+        a retry builds on them)."""
+        root = self.sandbox["root"]
+        if self.error:
+            SB.stop_agent(root, self.name)
+        problem = SB.sync_out(root, self.name, self.cwd, self.sandbox["wd"])
+        if problem:
+            self.error = f"{self.error}; {problem}" if self.error else problem
+
     def run(self) -> None:
         started = last = time.time()
         log_dir = Path(self.b.path).parent / "logs"
@@ -178,9 +210,13 @@ class AgentRun:
                 kill_tree(self.proc)
                 return
         try:
-            exe = shutil.which(self.cmd[0]) or self.cmd[0]
+            exe = shutil.which(self.cmd[0]) or self.cmd[0]  # the stand-in may be a list: [python, script]
+            argv = [exe, *self.cmd[1:]]
+            if self.sandbox:
+                argv, _ = self.sandbox_cmd()
+                started = last = time.time()
             with open(err_path, "w", encoding="utf-8", errors="replace") as err:
-                self.proc = subprocess.Popen([exe, *self.cmd[1:]], cwd=self.cwd, env=self.env, stdin=subprocess.PIPE,
+                self.proc = subprocess.Popen(argv, cwd=self.cwd, env=self.env, stdin=subprocess.PIPE,
                                              stdout=subprocess.PIPE, stderr=err, text=True, encoding="utf-8",
                                              errors="replace", bufsize=1, **NEW_GROUP)
                 threading.Thread(target=watchdog, daemon=True).start()
@@ -222,6 +258,11 @@ class AgentRun:
         finally:
             done.set()
             kill_tree(self.proc)  # leftover children (npm, node, uvicorn, browsers) must not hold locks or ports
+            if self.sandbox and self.sandbox.get("wd"):
+                try:
+                    self.sandbox_back()
+                except Exception as e:
+                    self.error = f"{self.error}; {e}" if self.error else str(e)[:500]
             self.b.add_cost(self.name, self.cost)
 
     def stop(self) -> None:
@@ -284,7 +325,9 @@ class SimulatedRun(AgentRun):
 PLAN_PROMPT = """You are the planner of an AI-native SDLC agent team. Break the accepted change at {rel} into an
 Epic → Stories → Tasks breakdown that {devs} developer agents can build IN PARALLEL in separate git worktrees.
 
-Read {rel}/intent.md, {rel}/spec.md and {rel}/plan.md (whichever exist), CLAUDE.md and the existing code.
+Read {rel}/intent.md, {rel}/spec.md and {rel}/plan.md (whichever exist), CLAUDE.md, sdlc/ARCHITECTURE.md (if it
+exists: the approved architecture — components, data stores and boundaries are decided there; plan within it, never
+around it) and the existing code.
 
 Rules:
 - One epic for the change. Stories follow the spec's user-facing capabilities (2–6 stories).
@@ -320,13 +363,203 @@ Do not write any files. Reply with ONLY the breakdown as one JSON object in a ``
 """
 
 
-def cmd_plan(root: Path, cfg: dict, a) -> None:
+ARCH_FALLBACK = """Design or update the system architecture for the change at {rel}, before anyone plans it. Read its
+intent.md and spec.md, sdlc/MISSION.md, CLAUDE.md, README.md, the dependency manifests and any existing
+sdlc/ARCHITECTURE.md and sdlc/adr/. Write sdlc/ARCHITECTURE.md (header lines Status: proposed, Change: {rel}, Updated:
+today; sections Context, Diagram as one ```mermaid flowchart, Components, Data, Key flows, Quality attributes, Security,
+Configuration, Decisions, Open questions, Out of scope) and one sdlc/adr/NNNN-<slug>.md per hard choice (Status,
+Context, Options considered with trade-offs, Decision, Consequences, Revisit when). Then run
+`python3 .sdlc/bin/arch_export.py` and look at sdlc/architecture.png; simplify the diagram if it is hard to read.
+If the change needs no architectural change, edit nothing and reply `NO ARCHITECTURE CHANGE: <why>`.
+Never set Status: approved and never write application code."""
+
+
+def arch_prompt(rel: str, feedback: list) -> str:
+    """The architect agent's own instructions (agents/architect.md) when the plugin is at hand, else the summary."""
+    body = ""
+    for d in (os.environ.get("SDLC_PLUGIN_DIR"), os.environ.get("CLAUDE_PLUGIN_ROOT"), str(Path(__file__).resolve().parents[1])):
+        f = Path(d or "") / "agents" / "architect.md"
+        if d and f.is_file():
+            body = re.sub(r"^---.*?---\s*", "", f.read_text(encoding="utf-8"), flags=re.S)
+            break
+    text = (f"You are the architect on an AI-native SDLC agent team. The change folder is {rel}.\n\n"
+            + (body or ARCH_FALLBACK.format(rel=rel)))
+    if feedback:
+        text += ("\n\nThe human reviewed your proposed sdlc/ARCHITECTURE.md and asked for these changes. Apply them, "
+                 "keep Status: proposed, and export the diagram again:\n" + "\n".join(f"- {x}" for x in feedback))
+    return text
+
+
+def arch_state(root: Path, change: Path) -> tuple[Path, dict]:
+    f = root / ".sdlc" / "state" / "architecture" / f"{change.name}.json"
+    try:
+        return f, json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return f, {}
+
+
+def arch_wait(root: Path, change: Path) -> dict:
+    rel = lambda p: p.relative_to(root).as_posix()
+    doc = root / "sdlc" / "ARCHITECTURE.md"
+    files = [rel(p) for p in (doc, root / "sdlc" / "architecture.png", root / "sdlc" / "architecture.svg",
+                              root / "sdlc" / "architecture.drawio") if p.is_file()]
+    text = doc.read_text(encoding="utf-8") if doc.is_file() else ""
+    m = re.search(r"^##\s*Decisions\s*\n(.*?)(?=^##\s|\Z)", text, re.S | re.M)
+    q = re.search(r"^##\s*Open questions\s*\n(.*?)(?=^##\s|\Z)", text, re.S | re.M)
+    return {"what": "architecture approval", "key": "A-1", "files": files,
+            "decisions": (m.group(1).strip()[:900] if m else ""),
+            "open_questions": [l.strip()[5:].strip() for l in (q.group(1) if q else "").splitlines()
+                               if l.strip().startswith("- [ ]")],
+            "approve": f'python3 .sdlc/bin/team.py architecture-approve {change.name} "<their note>"',
+            "changes": f'python3 .sdlc/bin/team.py architecture-changes {change.name} "<their words>"'}
+
+
+def architecture_gate(root: Path, cfg: dict, change: Path, a) -> dict | None:
+    """Before the first plan of a change: the architect designs (or checks) the system, a human approves it.
+    Returns None when planning may go ahead, else what the human has to decide."""
+    acfg = cfg["team"].get("architect") or {}
+    if acfg.get("mode", "auto") == "off" or (getattr(a, "simulate", False) and not os.environ.get("SDLC_CLAUDE_CMD")):
+        if problem := architecture_problem(root):  # no architect here, but never plan against an unapproved one
+            sys.exit(problem)
+        return None
+    sf, st = arch_state(root, change)
+    doc = root / "sdlc" / "ARCHITECTURE.md"
+    status = (header_field(doc, "Status") or "").lower()
+    if st.get("result") == "unchanged" and not st.get("feedback_pending"):
+        return None
+    if status in ("approved", "accepted") and not st.get("feedback_pending") and st.get("result") in ("approved", "proposed"):
+        return None  # approved (by architecture-approve, or by hand in the file)
+    if status == "proposed" and not st.get("feedback_pending"):
+        if yolo(root, "architecture"):
+            who = yolo_by(root)
+            approve_architecture(root, cfg, change, who, YOLO_NOTE.format(who=who))
+            log(f"architecture approved automatically ({who})")
+            return None
+        return arch_wait(root, change)  # still waiting for the human (also one proposed by /sdlc:architect)
+    rel = change.relative_to(root).as_posix()
+    b = Board()
+    b.upsert_agent("architect", role="architect", status="working", activity="designing the system")
+    b.event(None, "architect", "activity", f"architecture for {change.name}: designing before planning")
+    log("architect: designing the system before the plan")
+    tools = BASE_TOOLS + EDIT_TOOLS + ["Bash(python3 .sdlc/bin/arch_export.py*)", "Bash(python .sdlc/bin/arch_export.py*)",
+                                       "Bash(ls*)", "Bash(mkdir *)", "Bash(cat *)", "Bash(git log*)"]
+    r = AgentRun(b, "architect", root, arch_prompt(rel, (st.get("feedback") or []) if st.get("feedback_pending") else []),
+                 cfg["team"]["models"].get("architect", "opus"), tools, None, int(acfg.get("timeout_minutes", 30)),
+                 plugin_dir=os.environ.get("SDLC_PLUGIN_DIR"))
+    r.run()
+    st["runs"] = st.get("runs", 0) + 1
+    st["feedback_pending"] = False
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    if "NO ARCHITECTURE CHANGE" in (r.result_text or ""):
+        st["result"], st["why"] = "unchanged", r.result_text.split("NO ARCHITECTURE CHANGE", 1)[1].strip(" :")[:300]
+        sf.write_text(json.dumps(st, indent=2), encoding="utf-8")
+        b.upsert_agent("architect", status="idle", activity="architecture unchanged")
+        log(f"architect: no architectural change ({st['why'][:120]})")
+        return None
+    if not doc.is_file():
+        b.upsert_agent("architect", status="idle", activity="failed: no ARCHITECTURE.md")
+        sys.exit(f"the architect wrote no sdlc/ARCHITECTURE.md ({r.error or (r.result_text or '')[-300:]})")
+    text = doc.read_text(encoding="utf-8")
+    if (header_field(doc, "Status") or "").lower() != "proposed":  # only a human approves
+        text = re.sub(r"(?mi)^(\W*Status:\s*)\S+.*$", r"\1proposed", text, count=1) if re.search(
+            r"(?mi)^\W*Status:", text) else "Status: proposed\n\n" + text
+        doc.write_text(text, encoding="utf-8")
+    if not (root / "sdlc" / "architecture.drawio").is_file():
+        subprocess.run([sys.executable, str(root / ".sdlc" / "bin" / "arch_export.py"), str(doc)], cwd=root,
+                       capture_output=True, text=True)
+    st["result"] = "proposed"
+    sf.write_text(json.dumps(st, indent=2), encoding="utf-8")
+    b.upsert_agent("architect", status="idle", activity="waiting for your approval of the architecture")
+    b.event(None, "architect", "design", "architecture proposed: sdlc/ARCHITECTURE.md + sdlc/architecture.png — "
+            "waiting for a human to approve before planning")
+    audit(root, "architecture-proposed", change=change.name)
+    if yolo(root, "architecture"):
+        who = yolo_by(root)
+        approve_architecture(root, cfg, change, who, YOLO_NOTE.format(who=who))
+        b.upsert_agent("architect", status="idle", activity="architecture approved automatically (YOLO)")
+        log(f"architecture approved automatically ({who})")
+        return None
+    w = arch_wait(root, change)
+    try:
+        import notify
+        notify.send(root, cfg, "needs_you", "🏛 Architecture is ready for you",
+                    f"{change.name}\n{w['decisions'][:600]}\nFiles: {', '.join(w['files'])}", [], f"arch-{change.name}")
+    except Exception:
+        pass
+    return w
+
+
+YOLO_NOTE = "approved automatically: YOLO mode is on (switched on by {who} on the board)"
+YOLO_GUIDANCE = ("YOLO mode is on, so no human will answer. You were stuck on: {why}. Pick the safest reasonable "
+                 "option that keeps to the spec and the approved architecture, write the decision and the reason in "
+                 "your commit message, and carry on.")
+
+
+def yolo_by(root: Path) -> str:
+    from sdlc_core import read_controls
+    return f"YOLO ({read_controls(root).get('updated_by') or 'human'})"
+
+
+def cmd_architecture_approve(root: Path, cfg: dict, a) -> None:
+    """The human's decision: the proposed architecture is approved; planning may start."""
+    change = resolve_change(root, cfg, a.change)
+    doc = root / "sdlc" / "ARCHITECTURE.md"
+    if (header_field(doc, "Status") or "").lower() != "proposed":
+        sys.exit("sdlc/ARCHITECTURE.md is not waiting for approval (Status is not proposed)")
+    who = a.by or (git(root, "config", "user.name") or "").strip() or "human"
+    approve_architecture(root, cfg, change, who, a.note)
+    print(f"architecture approved by {who}; planning can start (run prepare / plan / run again)")
+
+
+def approve_architecture(root: Path, cfg: dict, change: Path, who: str, note: str = "") -> None:
+    doc = root / "sdlc" / "ARCHITECTURE.md"
+    text = doc.read_text(encoding="utf-8")
+    text = re.sub(r"(?mi)^(\W*Status:\s*)proposed\b.*$", r"\1approved", text, count=1)
+    stamp = f"Approved by: {who}  \nApproved for: {change.name}  \nApproved on: {time.strftime('%Y-%m-%d')}"
+    text = re.sub(r"(?mi)^(\W*Status:\s*approved.*)$", lambda m: m.group(1) + "  \n" + stamp, text, count=1)
+    if note:
+        text = text.rstrip() + f"\n\n## Approval note\n\n{note}\n"
+    doc.write_text(text, encoding="utf-8")
+    for adr in sorted((root / "sdlc" / "adr").glob("*.md")):
+        t = adr.read_text(encoding="utf-8")
+        if re.search(r"(?mi)^\W*Status:\s*proposed", t):
+            adr.write_text(re.sub(r"(?mi)^(\W*Status:\s*)proposed", r"\1accepted", t, count=1), encoding="utf-8")
+    sf, st = arch_state(root, change)
+    st.update(result="approved", approved_by=who)
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    sf.write_text(json.dumps(st, indent=2), encoding="utf-8")
+    Board().event(None, "human", "design", f"architecture approved by {who}" + (f": {note}" if note else ""))
+    audit(root, "architecture-approved", change=change.name, by=who)
+    if cfg["pipeline"].get("commit", True):
+        paths = [p for p in ("sdlc/ARCHITECTURE.md", "sdlc/adr", "sdlc/architecture.png", "sdlc/architecture.svg",
+                             "sdlc/architecture.drawio") if (root / p).exists()]
+        git(root, "add", *paths)
+        git(root, "commit", "-q", "-m", f"architecture: {change.name}", "-m", f"Approved by {who}.")
+
+
+def cmd_architecture_changes(root: Path, cfg: dict, a) -> None:
+    """The human asks for changes: the architect runs again with this feedback before anything is planned."""
+    change = resolve_change(root, cfg, a.change)
+    sf, st = arch_state(root, change)
+    st.setdefault("feedback", []).append(a.text)
+    st["feedback_pending"] = True
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    sf.write_text(json.dumps(st, indent=2), encoding="utf-8")
+    Board().event(None, "human", "design", f"architecture changes requested: {a.text}")
+    print("noted; the architect revises it on the next prepare / plan / run")
+
+
+def cmd_plan(root: Path, cfg: dict, a) -> dict | None:
     change = resolve_change(root, cfg, a.change)
     rel = change.relative_to(root).as_posix()
     if (header_field(change / "intent.md", "Status") or "") not in ("accepted", "approved"):
         sys.exit("intent.md must be Status: accepted before the team plans it")
     out = change / "breakdown.json"
     if not out.is_file() or a.replan:
+        if wait := architecture_gate(root, cfg, change, a):
+            print(f"\nARCHITECTURE WAITING FOR A HUMAN — review {', '.join(wait['files'])}, then:\n"
+                  f"  approve:  {wait['approve']}\n  changes:  {wait['changes']}")
+            return wait
         if a.simulate:
             out.write_text(json.dumps(SIM_BREAKDOWN, indent=2), encoding="utf-8")
         else:
@@ -533,11 +766,13 @@ def load_breakdown(root: Path, cfg: dict, change: Path, data: dict, devs: int) -
         if existing == change.name and m.get("breakdown_sha") == sha:
             log("board already holds this breakdown — keeping it")
             return
-        if board_untouched(b):
+        finished = existing != change.name and all(i["status"] == "done" for i in b.items() if i["type"] in ("task", "design"))
+        if board_untouched(b) or finished:
             # nothing has been worked on yet, so reloading loses nothing — no human reset needed
-            log(f"breakdown changed and no work has started — reloading the board"
+            log((f"{existing} is finished — saved under the board's runs; " if finished and not board_untouched(b) else
+                 "breakdown changed and no work has started — ") + "reloading the board"
                 + (f" (was {existing})" if existing != change.name else ""))
-            b.clear()
+            b.clear()  # archives the old run first
         elif existing == change.name and m.get("breakdown_sha") is None:
             b.set_meta(breakdown_sha=sha)  # board from an older kit with work in progress: adopt, keep it
             return
@@ -667,7 +902,8 @@ Acceptance criteria:
 {acceptance}
 
 It belongs to story {story_key} "{story_title}" of epic "{epic_title}". Everything you need is above; look things up
-in {rel}/spec.md or {rel}/plan.md only when a detail is missing (search them, don't read them whole). Follow CLAUDE.md.
+in {rel}/spec.md or {rel}/plan.md only when a detail is missing (search them, don't read them whole). Follow CLAUDE.md
+and the approved sdlc/ARCHITECTURE.md (where each piece lives and what talks to what) when it exists.
 {extra}
 How to work:
 1. Check messages first: {cli} inbox  (check again after each major step — teammates may answer you).
@@ -711,6 +947,16 @@ Do this:
    .sdlc/evidence/): the curl response (curl -s ... -o .sdlc/evidence/api.txt), the test log, a screenshot.
    {cli} qa-pass {key} "what you checked" --evidence <file> [<file> ...]
    {cli} qa-fail {key} "steps to reproduce · expected · actual"
+"""
+
+REPLY_PROMPT = """You are {agent}, the {role} on an AI-native SDLC agent team, between assignments. The person wrote
+to you on the team board:
+{messages}
+
+Answer each message now: {cli} reply <id> "your answer". Be brief and concrete. Look at the code, your worktree's git
+log or the board ({cli} show <key>) when the answer needs facts.
+Do not start new work or change code in this run. If a message asks for a change, say in your reply what you would do
+and pass the request to the lead: {cli} ask lead "<the request, with the task key>". Then stop.
 """
 
 HELP_PROMPT = """You are {agent} on an AI-native SDLC agent team. Your teammate {dev} is BLOCKED on task {key}: {title}
@@ -861,12 +1107,30 @@ class Lead:
                 self.b.event(t["key"], "lead", "system", f"released stale QA claim by {claim} from an earlier run")
                 log(f"{t['key']}: released stale QA claim by {claim}")
         self.sync_bin()
+        self.serve_sandboxes()
         self.b.set_meta(status="running", started_at=utcnow(), integration_branch=self.integration,
                         team={"developers": self.devs, "qa": self.qas, "designers": self.designers})
         if self.design:
             self.start_design_server()
         self.b.event(None, "lead", "system", f"team started: {', '.join(self.designers + self.devs + self.qas)}")
         self.warm(self.devs + self.qas)
+
+    def serve_sandboxes(self) -> None:
+        """team.mode: sandbox — sandboxed agents report through the board server's agent port; start the board if
+        nobody has, and make the token they authenticate with."""
+        if not SB.enabled(self.cfg) or self.a.simulate:
+            return
+        SB.token(self.root)
+        if port_free(SB.agent_port(self.cfg)):
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "board_server.py")], cwd=self.root,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, **NEW_GROUP)
+            for _ in range(40):
+                if not port_free(SB.agent_port(self.cfg)):
+                    break
+                time.sleep(0.25)
+            log(f"board started for the sandboxed agents (agent port {SB.agent_port(self.cfg)})")
+        self.b.event(None, "lead", "system", "sandbox mode: " + ", ".join(
+            (self.t.get("sandbox") or {}).get("roles") or []) + " teammates each run in their own Docker Sandbox")
 
     def start_design_server(self) -> None:
         """Serve the worktrees' design folders on localhost so designer, devs, QA and the human see the mockup."""
@@ -889,6 +1153,9 @@ class Lead:
 
     def env_for(self, agent: str, role: str) -> dict:
         env = {"SDLC_AGENT": agent, "SDLC_ROLE": role, "SDLC_BOARD_DB": str(self.b.path)}
+        if SB.sandboxed(self.cfg, role) and not self.a.simulate:  # the board's database is not reachable from a VM
+            env = {"SDLC_AGENT": agent, "SDLC_ROLE": role, "SDLC_BOARD_URL": SB.board_url(self.cfg),
+                   "SDLC_BOARD_TOKEN": SB.token(self.root)}
         if self.tracker:
             env.update(self.tracker.mcp_env())
         return env
@@ -1033,7 +1300,8 @@ class Lead:
                            extra_env=self.env_for(agent, role), add_dirs=add_dirs,
                            stall_min=self.t.get("stall_minutes", 12),
                            plugin_dir=[os.environ.get("SDLC_PLUGIN_DIR")] +
-                                      (list(self.d.get("plugin_dirs") or []) if role == "designer" else []))
+                                      (list(self.d.get("plugin_dirs") or []) if role == "designer" else []),
+                           sandbox={"root": self.root, "cfg": self.cfg} if SB.sandboxed(self.cfg, role) else None)
         th = threading.Thread(target=run.run, daemon=True, name=f"{agent}:{t['key']}")
         self.running[agent] = (th, run, t["key"], kind)
         self.b.upsert_agent(agent, status="helping" if kind == "helper" else "designing" if kind == "designer" else "working",
@@ -1080,7 +1348,7 @@ class Lead:
         self.b.update(t["key"], "lead", status="in_progress", assignee=agent, branch=branch)
         behaviour = "block" if self.a.simulate and t["key"] == "T-4" and not self.help_rounds.get("T-4") else ""
         self.launch(agent, "developer", "developer", t, DEV_PROMPT.format(**ctx), wt,
-                    self.t["models"]["developer"], behaviour=behaviour)
+                    self.models()["developer"], behaviour=behaviour)
 
     def start_qa(self, agent: str, t: dict) -> None:
         """Claim the task now; check out, install and start the app in the background so the lead keeps
@@ -1124,7 +1392,7 @@ class Lead:
         if self.design and self.design["key"] in t["depends_on"]:
             prompt += DESIGN_FOR_QA.format(mockup_url=self.mockup_url())
         port = int(app.split(":")[2].split()[0].split("/")[0]) if app else None
-        self.launch(agent, "qa", "qa", t, prompt, wt, self.t["models"]["qa"], port=port, behaviour=behaviour)
+        self.launch(agent, "qa", "qa", t, prompt, wt, self.models()["qa"], port=port, behaviour=behaviour)
 
     def lead_check(self, t: dict) -> None:
         """Verify a no-QA task in its developer's worktree (still on the task branch) in the background."""
@@ -1204,7 +1472,7 @@ class Lead:
             budget=max(10, int(self.t["run_timeout_minutes"] * 0.6)),
             critique="; if the impeccable skill is loaded, run its critique and audit on the mockup and fix the findings")
         self.b.update(d["key"], "lead", status="in_progress", branch=branch)
-        self.launch(agent, "designer", "designer", d, prompt, wt, self.t["models"].get("designer", "sonnet"),
+        self.launch(agent, "designer", "designer", d, prompt, wt, self.models().get("designer", "sonnet"),
                     behaviour=self.rel)
 
     def start_help(self, agent: str, t: dict) -> None:
@@ -1215,8 +1483,21 @@ class Lead:
         self.help_rounds[t["key"]] = self.help_rounds.get(t["key"], 0) + 1
         self.b.event(t["key"], "lead", "help", f"{agent} sent to help {t['assignee']} (round {self.help_rounds[t['key']]})")
         cwd = self.wt(agent)
-        self.launch(agent, "helper", "helper", t, HELP_PROMPT.format(**ctx), cwd, self.t["models"]["helper"],
+        self.launch(agent, "helper", "helper", t, HELP_PROMPT.format(**ctx), cwd, self.models()["helper"],
                     add_dirs=[str(self.wt(t["assignee"]))], behaviour=t["assignee"])
+
+    def start_reply(self, agent: str, role: str) -> None:
+        """The person wrote to a teammate that is between assignments: answer on the board now, not at its next task."""
+        msgs = self.b.inbox(agent, role)
+        if not msgs:
+            return
+        key = next((m["item_key"] for m in reversed(msgs) if m.get("item_key")), None)
+        lines = "\n".join(f"- #{m['id']} from {m['sender']}" + (f" about {m['item_key']}" if m.get("item_key") else "")
+                          + f": {m['text']}" for m in msgs)
+        prompt = REPLY_PROMPT.format(agent=agent, role=role, messages=lines, cli=BOARD_CLI)
+        self.b.event(key, "lead", "system", f"{agent} is answering your message")
+        # read-only tools and the board, like a helper: an answer, not new work
+        self.launch(agent, "helper", "reply", {"key": key}, prompt, self.wt(agent), self.models().get("helper", "sonnet"))
 
     # ---------------------------------------------------------------- app for QA
     def start_app(self, agent: str, wt: Path, port: int) -> str | None:
@@ -1310,7 +1591,24 @@ class Lead:
                     self.b.update(key, "lead", note=f"{agent} answered — back to {t['assignee']}", status="in_progress")
         self.b.upsert_agent(agent, status="idle", item_key=None, activity=f"finished {kind} {key}")
 
+    def models(self) -> dict:
+        """Read fresh each time: the human may switch a phase's model on the board while the team runs."""
+        try:
+            return load_config(self.root)["team"]["models"]
+        except Exception:
+            return self.t["models"]
+
+    def auto_note(self) -> str:
+        return YOLO_NOTE.format(who=yolo_by(self.root)) if yolo(self.root) else "auto-approved (team.design.approval = auto)"
+
     def escalate(self, t: dict, why: str) -> None:
+        if yolo(self.root) and not any("RESUMED by yolo" in (e.get("text") or "")
+                                       for e in self.b.events(item_key=t["key"], limit=400)):
+            # no human to ask: send it back once with a "decide yourself" note; a second time it waits on the board
+            self.b.event(t["key"], "lead", "status", f"stuck: {why}")
+            self.b.resume(t["key"], YOLO_GUIDANCE.format(why=why), actor="yolo")
+            log(f"YOLO: {t['key']} was stuck ({why}); sent back to the team to decide")
+            return
         self.escalated.add(t["key"])
         self.b.set_meta(escalated=sorted(self.escalated))
         self.b.update(t["key"], "lead", note=f"ESCALATED to a human: {why}", status="blocked")
@@ -1365,8 +1663,8 @@ class Lead:
                 verdict = d.get("qa_by") or ""
                 if verdict.startswith("approved:"):
                     self.merge(d)
-                elif self.d.get("approval") == "auto" or getattr(self.a, "auto_approve_design", False):
-                    self.b.approve_design(d["key"], "auto-approved (team.design.approval = auto)", actor="lead")
+                elif self.d.get("approval") == "auto" or getattr(self.a, "auto_approve_design", False) or yolo(self.root, "design"):
+                    self.b.approve_design(d["key"], self.auto_note(), actor="lead")
                 elif time.time() - self._waiting_note > 300:
                     self._waiting_note = time.time()
                     self.b.event(d["key"], "lead", "system", "waiting for the human to approve the design — "
@@ -1416,6 +1714,11 @@ class Lead:
             pick = (back or todo or [None])[0]
             if pick:
                 self.start_dev(dev, pick)
+        # 5. a teammate with nothing to do whom the person wrote to on the board: a short run to answer
+        for agent in self.idle(self.devs + self.qas + self.designers):
+            role = "developer" if agent in self.devs else "qa" if agent in self.qas else "designer"
+            if any(m["sender"] == "human" for m in self.b.inbox(agent, role, mark_read=False)):
+                self.start_reply(agent, role)
         if self.sync and time.time() - getattr(self, "_last_sync", 0) > self.t["sync_seconds"]:
             self._last_sync = time.time()
             self.sync.run()
@@ -1458,6 +1761,15 @@ class Lead:
         return self.wrap_up()
 
     def wrap_up(self) -> int:
+        try:
+            return self._wrap_up()
+        finally:
+            try:
+                self.b.archive("finished")  # stays visible under the board's runs after the next change starts
+            except Exception:
+                pass
+
+    def _wrap_up(self) -> int:
         ts = self.tasks()
         done = [t for t in ts if t["status"] == "done"]
         iwt = self.wt("integration")
@@ -1530,7 +1842,7 @@ How to work (fast, and the quality bar does not move):
    Read tool — not in grep/sed/cat slices — and don't explore the rest of the repo. Your first file change should
    come within about 5 minutes.
 1. The tasks above are your spec. Only when a detail is missing, search {rel}/spec.md or {rel}/plan.md — don't read
-   them whole. Follow CLAUDE.md.
+   them whole. Follow CLAUDE.md, and sdlc/ARCHITECTURE.md when it exists (search it for your component).
 2. Scaffolding (a new frontend/backend project, config) comes from the official generators, e.g.
    `npm create vite@latest frontend -- --template react-ts`, then adjust — don't hand-type boilerplate.
 3. New packages go into the manifest, then `{py} .sdlc/bin/sdlc.py verify setup`. Never install by hand.
@@ -1670,7 +1982,7 @@ class TeamLead(Lead):
             self.spawned.append(agent)
         bm = re.search(r"budget:? about (\d+) minutes", text, re.I)
         self.jobs[agent] = {"keys": keys, "kind": kind, "started": time.time(), "budget": int(bm.group(1)) if bm else 0}
-        model = self.t["models"].get("helper" if kind == "helper" else role, "sonnet")
+        model = self.models().get("helper" if kind == "helper" else role, "sonnet")
         self.assignments.append({
             "agent": agent, "action": action, "agent_type": TL_ROLES[kind], "model": model, "keys": keys,
             "title": title, "file": str(f),
@@ -1795,8 +2107,8 @@ class TeamLead(Lead):
                 self.assign_design(d)
             elif d["status"] == "review" and (d.get("qa_by") or "").startswith("approved:"):
                 self.merge_branch(d["branch"], [d])
-            elif d["status"] == "review" and (self.d.get("approval") == "auto" or self.a.auto_approve_design):
-                self.b.approve_design(d["key"], "auto-approved (team.design.approval = auto)", actor="lead")
+            elif d["status"] == "review" and (self.d.get("approval") == "auto" or self.a.auto_approve_design or yolo(self.root, "design")):
+                self.b.approve_design(d["key"], self.auto_note(), actor="lead")
                 self.merge_branch(d["branch"], [self.b.item(d["key"])])
 
     def assign_design(self, d: dict) -> None:
@@ -2106,7 +2418,7 @@ class TeamLead(Lead):
             f = self.adir / f"{agent}-update-{int(time.time())}.md"
             f.write_text(note + "\n", encoding="utf-8")
             self.assignments.append({"agent": agent, "action": "send", "agent_type": TL_ROLES["developer"],
-                                     "model": self.t["models"].get("developer", "sonnet"), "keys": j["keys"],
+                                     "model": self.models().get("developer", "sonnet"), "keys": j["keys"],
                                      "title": "scope change", "file": str(f), "message": note})
             log(f"rebalanced: {', '.join(t['key'] for t in move)} from {agent} → {idle}")
             return [t for t in (self.b.item(m["key"]) for m in takeable) if t]
@@ -2254,13 +2566,20 @@ def clear_stale_git_locks(root: Path, older_than: float = 120) -> list:
 
 def cmd_prepare(root: Path, cfg: dict, a) -> None:
     """Start (or restart) an agent-teams session: plan if needed, worktrees, installs, first assignments."""
+    if SB.enabled(cfg):
+        sys.exit("team.mode is sandbox: teammates run in Docker Sandboxes, which only the background runner starts — "
+                 "use Background mode (team.py run), or set team.mode: local in sdlc.yaml for Agent Teams")
     os.environ["SDLC_LOG_STDERR"] = "1"
     a = tl_args(a)
     with contextlib.redirect_stdout(sys.stderr):
         clear_stale_git_locks(root)
     change = resolve_change(root, cfg, a.change)
     with contextlib.redirect_stdout(sys.stderr):  # stdout carries only the JSON for the session lead
-        cmd_plan(root, cfg, a)
+        wait = cmd_plan(root, cfg, a)
+    if wait:  # nothing is planned until a human approves the architecture
+        print(json.dumps({"assignments": [], "waiting_for_human": [wait], "working": [], "progress": "0/0",
+                          "finished": False, "board": "architecture first"}, indent=2))
+        return
     lead = TeamLead(root, cfg, change, a, session_start=True)
     lead.setup_session()
     out = lead.step()
@@ -2311,6 +2630,21 @@ def cmd_watch(root: Path, cfg: dict, a) -> None:
         except ValueError:
             seen = {}
         b = Board()
+        if b.meta().get("tl"):  # the person wrote on the board: teammates only see it if the lead relays it now
+            mail = []
+            for m in b.take_from_human():
+                about = f" about {m['item_key']}" if m.get("item_key") else ""
+                for to in b.recipients(m["recipient"]):
+                    mail.append({"to": to, "id": m["id"], "message": (
+                        f"Message from the person on the team board (#{m['id']}{about}): {m['text']}\n"
+                        f"Answer it now: python3 .sdlc/bin/board.py --as {to} reply {m['id']} \"...\" — act on it if it "
+                        "changes your work, then carry on.")})
+            if mail:
+                print(json.dumps({"over_budget": [], "work_waiting": [], "messages": mail,
+                                  "do": "SendMessage each entry's message to its 'to' teammate; an entry for 'lead' is "
+                                        "for you: answer it on the board and act on it. Then start watch again"},
+                                 indent=2))
+                return
         try:  # the supervisor's findings: in act mode the lead relays them, in trial mode they only go to the board
             import supervisor
             told = [f for f in supervisor.check(root, cfg, b) if f["mode"] == "act"]
@@ -2414,7 +2748,15 @@ def cmd_run(root: Path, cfg: dict, a) -> None:
     b = Board()
     if not b.items(type_="task"):
         log("board is empty — planning first")
-    cmd_plan(root, cfg, a)  # plans if needed; reloads an edited breakdown.json while no work has started
+    wait = cmd_plan(root, cfg, a)  # plans if needed; reloads an edited breakdown.json while no work has started
+    limit = time.time() + 60 * cfg["team"]["design"].get("approval_timeout_minutes", 240)
+    while wait:  # background mode: the human approves (or asks for changes) from a terminal, then the run goes on
+        if time.time() > limit:
+            sys.exit("architecture still waiting for approval; run again after you decide")
+        time.sleep(10)
+        sf, st = arch_state(root, change)
+        if st.get("feedback_pending") or (header_field(root / "sdlc" / "ARCHITECTURE.md", "Status") or "").lower() != "proposed":
+            wait = cmd_plan(root, cfg, a)
     if b.meta().get("change") != change.name:
         sys.exit(f"the board holds {b.meta().get('change')}; run team.py reset first")
     if not shutil.which("claude") and not a.simulate:
@@ -2463,6 +2805,10 @@ def main() -> None:
         s.add_argument("--done", nargs="*", default=[], help="teammates that reported done (or stopped)")
         s.add_argument("--simulate", action="store_true")
         s.add_argument("--auto-approve-design", action="store_true")
+    s = sub.add_parser("architecture-approve", help="human: approve the proposed sdlc/ARCHITECTURE.md")
+    s.add_argument("change"); s.add_argument("note", nargs="?", default=""); s.add_argument("--by", default="")
+    s = sub.add_parser("architecture-changes", help="human: ask the architect to revise it")
+    s.add_argument("change"); s.add_argument("text")
     s = sub.add_parser("watch")
     s.add_argument("change", nargs="?")
     s.add_argument("--grace", type=float, default=1.0, help="report at budget × grace")
@@ -2477,7 +2823,8 @@ def main() -> None:
         sys.exit("not an SDLC repo: run /sdlc:init first")
     cfg = load_config(root)
     {"plan": cmd_plan, "run": cmd_run, "status": cmd_status, "reset": cmd_reset, "prepare": cmd_prepare,
-     "next": cmd_next, "wrap": cmd_wrap, "allow": cmd_allow, "watch": cmd_watch}[a.cmd](root, cfg, a)
+     "next": cmd_next, "wrap": cmd_wrap, "allow": cmd_allow, "watch": cmd_watch,
+     "architecture-approve": cmd_architecture_approve, "architecture-changes": cmd_architecture_changes}[a.cmd](root, cfg, a)
 
 
 if __name__ == "__main__":

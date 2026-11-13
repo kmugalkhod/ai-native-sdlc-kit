@@ -25,6 +25,7 @@
 - Nothing is implemented without an accepted plan.md. When the implementation departs from the plan, update plan.md in the same commit.
 - Governance files (`.sdlc/config.json`, `.sdlc/state/`, `.sdlc/bin/`) are human-owned; hooks block edits to them.
 - The agent never pushes to a protected branch and never runs a production action without a release authorization.
+- Settings live in `sdlc.yaml` (YOLO, model per phase, team size, ports, commands). When the user asks to change a setting, edit that file and tell them what changed; never change it on your own initiative.
 
 ## Things Claude gets wrong
 <!-- One line per repeated mistake. -->

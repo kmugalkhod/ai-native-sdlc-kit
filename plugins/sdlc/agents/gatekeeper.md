@@ -15,6 +15,9 @@ must not become. A plausible, well-argued, easy request can still be drift.
 Escalate if ANY of these hold:
 - It builds something MISSION.md's out-of-scope ("Never") list rules out, or stretches the product beyond what
   MISSION.md says it is. Name the line it conflicts with.
+- `sdlc/ARCHITECTURE.md` exists and the plan adds a component, data store, queue, external service, public API surface
+  or deployment unit it does not have, or contradicts an accepted ADR in `sdlc/adr/`. Architecture changes need a
+  human; name the component.
 - It does not solve the problem stated in intent.md, or quietly changes scope.
 - An open question from the predecessor is neither answered nor carried forward with an owner.
 - It contradicts a policy skill, CLAUDE.md, or a resolved flagged concern.
