@@ -58,6 +58,10 @@ DEFAULTS: dict = {
     "checks": {"deep_globs": [], "mutation_timeout": 600},
     "team": {
         "developers": 2, "qa_agents": 1,
+        "mode": "local",  # local: each agent in a git worktree here · sandbox: each in its own Docker Sandbox (VM)
+        # sandbox mode: which roles get a sandbox (the others run here), and the clone's folder inside it ("" = find it)
+        # agent_port: the one port sandboxed agents may call here (board.py commands); the board's own port stays closed
+        "sandbox": {"roles": ["developer", "qa"], "workdir": "", "agent_port": 8766},
         "models": {"planner": "sonnet", "developer": "sonnet", "qa": "sonnet", "helper": "sonnet",
                    "designer": "sonnet", "architect": "opus"},
         "architect": {"mode": "auto", "timeout_minutes": 30},  # auto: before the first plan of a change | off
@@ -126,6 +130,7 @@ SETTINGS_REL = "sdlc.yaml"
 SETTINGS_KEYS = {
     "team.developers": ["team.developers"],
     "team.qa_agents": ["team.qa_agents"],
+    "team.mode": ["team.mode"],
     "ports.board": ["team.board_port"],
     "ports.holdout": ["holdout.port"],
     "ports.qa": ["team.qa.port_base"],
@@ -280,6 +285,10 @@ SETTINGS_TEMPLATE = """\
 # true = no approval stops. Pushing to main and production deploys still always ask a human.
 yolo: {yolo}
 
+# With yolo false: gates that approve themselves anyway, comma-separated, from
+# intent, spec, architecture, plan, design, review. Empty = every gate waits for you.
+auto_approve: {auto}
+
 # Model per phase: {choices}
 models:
   spec: {m_spec}  # intent and spec
@@ -290,10 +299,11 @@ models:
   qa: {m_qa}  # testing in the browser
   review: {m_review}  # reviewers, gates, triage, evals
 
-# Agent team size, used by /sdlc:loop --team.
+# Agent team, used by /sdlc:loop --team.
 team:
   developers: {developers}
   qa_agents: {qa_agents}
+  mode: {mode}  # local = git worktrees on this machine · sandbox = each agent in its own Docker Sandbox
 
 # Ports. Give each copy of a project its own, so several can run side by side.
 ports:
@@ -318,11 +328,11 @@ def ensure_settings(root: Path) -> Path:
     if not p.exists():
         cfg = load_config(root)
         c = read_controls(root)
-        v = {"yolo": _fmt(bool(c.get("yolo"))), "choices": ", ".join(cfg.get("model_choices") or ["haiku", "sonnet", "opus"])}
+        v = {"yolo": _fmt(bool(c.get("yolo"))), "auto": '""', "choices": ", ".join(cfg.get("model_choices") or ["haiku", "sonnet", "opus"])}
         for ph, _, keys in PHASES:
             v[f"m_{ph}"] = _fmt(_get(cfg, keys[0]) or "")
         t, q = cfg["team"], cfg["team"]["qa"]
-        v.update(developers=t["developers"], qa_agents=t["qa_agents"], board=t["board_port"], holdout=cfg["holdout"]["port"],
+        v.update(developers=t["developers"], qa_agents=t["qa_agents"], mode=t.get("mode") or "local", board=t["board_port"], holdout=cfg["holdout"]["port"],
                  qa=q["port_base"], start=_fmt(q.get("start_cmd") or cfg["holdout"].get("start_cmd") or ""),
                  **{k: _fmt(cfg["verify"].get(k) or "") for k in ("setup", "build", "test", "lint")})
         p.write_text(SETTINGS_TEMPLATE.format(**v), encoding="utf-8")
@@ -409,10 +419,22 @@ def write_controls(root: Path, by: str = "", **changes) -> dict:
     return {**c, "yolo": yolo(root)}
 
 
-def yolo(root: Path) -> bool:
-    """YOLO: the person switched approvals off for this project. Never covers pushes to main or production deploys."""
+GATES = ("intent", "spec", "architecture", "plan", "design", "review")  # the gates a person may let pass on their own
+
+
+def auto_gates(root: Path) -> list[str]:
+    """Gates sdlc.yaml's auto_approve lets through without a person (yolo off). Unknown names are ignored."""
+    v = read_settings(root).get("auto_approve") or ""
+    names = [x.strip().lower() for x in (v if isinstance(v, list) else str(v).split(","))]
+    return [g for g in GATES if g in names]
+
+
+def yolo(root: Path, gate: str | None = None) -> bool:
+    """YOLO: the person switched approvals off for this project, or (with `gate`) for that one gate through
+    auto_approve. Never covers pushes to main or production deploys."""
     s = read_settings(root)
-    return bool(s["yolo"]) if "yolo" in s else bool(read_controls(root).get("yolo"))
+    on = bool(s["yolo"]) if "yolo" in s else bool(read_controls(root).get("yolo"))
+    return on or bool(gate and gate.split(":")[0] in auto_gates(root))
 
 
 def phase_models(root: Path, cfg: dict | None = None) -> list[dict]:

@@ -19,7 +19,7 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parent.parent
 TEMPLATES = PLUGIN / "templates"
 BIN_FILES = ["sdlc_core.py", "sdlc.py", "pipeline.py", "evals.py", "monitor.py", "loop.py",
-             "board.py", "team.py", "trackers.py", "board_server.py", "why_slow.py", "merge_gate.py", "doctor.py", "cost_report.py",
+             "board.py", "team.py", "trackers.py", "board_server.py", "sandbox.py", "run_report.py", "why_slow.py", "merge_gate.py", "doctor.py", "cost_report.py",
              "mutate.py", "notify.py", "supervisor.py", "manager.py", "schedule.py", "arch_export.py",
              "review.py", "review_page.py", "gate.py"]
 CI_FILES = {

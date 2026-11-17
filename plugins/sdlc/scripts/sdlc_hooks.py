@@ -368,8 +368,123 @@ def activity(root: Path, cfg: dict, payload: dict) -> None:
         pass
 
 
+ATTENTION = "attention.json"  # .sdlc/state/: what the main session (the lead) is doing, for the board's agent cards
+
+
+def _clip(s: str, n: int = 110) -> str:
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _set_attention(root: Path, state: str, note: str) -> None:
+    p = root / ".sdlc" / "state" / ATTENTION
+    try:
+        cur = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except (OSError, ValueError):
+        cur = {}
+    cur["lead"] = {"state": state, "note": _clip(note), "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "since": cur.get("lead", {}).get("since") if cur.get("lead", {}).get("state") == state else time.time()}
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cur), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def attention(root: Path, cfg: dict, payload: dict, event: str) -> None:
+    """The main session's state for the board (Working / Needs you / Idle), and board messages to the lead.
+
+    Only the session the person talks to: team agents and subagents report through the board itself. On Stop,
+    messages sent to the lead from the board are handed over and Claude carries on with them instead of stopping."""
+    if on_own(payload) or not (root / ".sdlc").is_dir():
+        return
+    if event == "prompt":
+        _set_attention(root, "working", payload.get("prompt") or "Working")
+    elif event == "ask":  # AskUserQuestion: the session waits for an answer in the chat
+        qs = (payload.get("tool_input") or {}).get("questions") or []
+        q = qs[0].get("question") if qs and isinstance(qs[0], dict) else ""
+        _set_attention(root, "needs", "Asking: " + (q or "a question in the chat"))
+    elif event == "notify":
+        msg = payload.get("message") or ""
+        if payload.get("notification_type") == "idle_prompt" or re.search(r"waiting for your input", msg, re.I):
+            _set_attention(root, "idle", "Waiting for your next instruction")
+        else:
+            _set_attention(root, "needs", "Asking: " + (msg or "approve a step in the chat"))
+    elif event == "tool":  # a tool ran after a question or a permission prompt: it was answered
+        p = root / ".sdlc" / "state" / ATTENTION
+        try:
+            if json.loads(p.read_text(encoding="utf-8")).get("lead", {}).get("state") == "needs":
+                _set_attention(root, "working", "Continuing after your answer")
+        except (OSError, ValueError):
+            pass
+    elif event == "stop":
+        db = root / ".sdlc" / "state" / "board.db"
+        rows = []
+        if db.exists():
+            try:
+                from board import Board  # noqa: E402
+                rows = Board(db).inbox("lead", "lead")
+                rows = [r for r in rows if r.get("sender") == "human"]
+            except Exception:
+                rows = []
+        if rows:
+            _set_attention(root, "working", "Reading your messages from the board")
+            text = "\n".join(f"- #{r['id']}: {r['text']}" + (f" (about {r['item_key']})" if r.get("item_key") else "")
+                              for r in rows)
+            print(json.dumps({"decision": "block", "reason": "The person sent you these messages from the board:\n"
+                              + text + "\nAnswer each one on the board first (they read it there): python3 "
+                              ".sdlc/bin/board.py --as lead reply <id> \"...\" — then act on them and carry on."}))
+            return
+        _set_attention(root, "idle", "Finished: ready for the next instruction")
+
+
+def agent_mail(payload: dict, event: str) -> None:
+    """Messages on the board for a teammate the background lead started (SDLC_AGENT, SDLC_BOARD_DB): handed to it
+    after its next tool call, or when it is about to stop, so it answers without having to remember to look."""
+    agent, db = os.environ.get("SDLC_AGENT", ""), os.environ.get("SDLC_BOARD_DB", "")
+    if not agent or agent in ("lead", "human") or not db or not Path(db).is_file():
+        return
+    from board import MAIL_STAMP, Board  # noqa: E402
+    d = Path(db).parent
+    try:
+        stamp = (d / MAIL_STAMP).read_text(encoding="utf-8").strip()
+        (d / f"mail-seen-{agent}").write_text(stamp, encoding="utf-8")  # before reading: newer mail re-arms
+        rows = Board(Path(db)).inbox(agent, os.environ.get("SDLC_ROLE") or None)
+    except Exception:
+        return
+    if not rows:
+        return
+    lines = "\n".join(f"- #{r['id']} from {r['sender']}" + (f" about {r['item_key']}" if r.get("item_key") else "")
+                      + f": {r['text']}" for r in rows)
+    note = ("New messages for you on the team board:\n" + lines + "\nAnswer each one now — "
+            "`python3 .sdlc/bin/board.py reply <id> \"...\"` (the person reads the answer on the board) — act on it "
+            "if it changes your work, then carry on with your task.")
+    if event == "tool":
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}}))
+    else:
+        print(json.dumps({"decision": "block", "reason": note}))
+
+
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode.startswith("agent-mail-"):
+        try:
+            payload = json.load(sys.stdin)
+        except Exception:
+            payload = {}
+        agent_mail(payload, mode.rsplit("-", 1)[1])
+        sys.exit(0)
+    if mode.startswith("attention-"):
+        try:
+            payload = json.load(sys.stdin)
+        except Exception:
+            payload = {}
+        root = find_root(payload.get("cwd"))
+        if root:
+            attention(root, {}, payload, mode.split("-", 1)[1])
+        sys.exit(0)
     try:
         payload = json.load(sys.stdin)
     except Exception:

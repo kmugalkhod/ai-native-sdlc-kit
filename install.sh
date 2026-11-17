@@ -58,7 +58,25 @@ if [ -n "$PY" ]; then
   "$PY" "$DEST/plugins/sdlc/scripts/kit_access.py" --dir "$DEST" --settings "$SETTINGS" || warn "could not update $SETTINGS; start sessions with: claude --add-dir $DEST"
 fi
 
-# 5. verify
+# 5. the one command to start with: sdlc-hq (opens the team board for the repo you are in)
+if [ -n "$PY" ]; then
+  BIN="$HOME/.local/bin"
+  mkdir -p "$BIN"
+  printf '#!/usr/bin/env bash\nexec "%s" "%s/plugins/sdlc/scripts/hq.py" "$@"\n' "$PY" "$DEST" > "$BIN/sdlc-hq"
+  chmod +x "$BIN/sdlc-hq"
+  case ":$PATH:" in
+    *":$BIN:"*) say "Added the sdlc-hq command" ;;
+    *) RCS=""
+       [ "$(uname)" = Darwin ] && RCS="$HOME/.zshrc"          # macOS terminals use zsh
+       for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do [ -f "$rc" ] && RCS="$RCS $rc"; done
+       for rc in $RCS; do
+         grep -qs 'ai-native-sdlc: sdlc-hq' "$rc" || printf '\nexport PATH="$HOME/.local/bin:$PATH"  # ai-native-sdlc: sdlc-hq\n' >> "$rc"
+       done
+       say "Added the sdlc-hq command (open a new terminal for it, or run: export PATH=\"\$HOME/.local/bin:\$PATH\")" ;;
+  esac
+fi
+
+# 6. verify
 if claude plugin list 2>/dev/null | grep -q "$PLUGIN@$MARKET"; then
   say "Installed."
 else
@@ -69,8 +87,8 @@ cat <<'EOF'
 
 Next:
   1. Sign in once:      claude auth login      (Claude Pro/Max/Team)  — or set ANTHROPIC_API_KEY / Bedrock vars
-  2. Open your app:     mkdir my-app && cd my-app && claude
-  3. Inside Claude:     /sdlc:loop <your idea>
+  2. In your app repo:  sdlc-hq                the board opens: pick the team, press Start team
+     (or, in Claude Code: /sdlc:loop <your idea>)
 
 Uninstall:  claude plugin uninstall sdlc@ai-native-sdlc && claude plugin marketplace remove ai-native-sdlc
             python3 ~/.ai-native-sdlc/plugins/sdlc/scripts/kit_access.py --dir ~/.ai-native-sdlc --remove

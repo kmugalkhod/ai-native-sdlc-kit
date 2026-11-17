@@ -210,7 +210,27 @@ class Board:
             mid = c.execute("INSERT INTO messages(ts,sender,recipient,item_key,text,reply_to) VALUES(?,?,?,?,?,?)",
                             (now(), sender, recipient, item_key, text[:4000], reply_to)).lastrowid
         self.event(item_key, sender, "message", f"@{recipient}: {text}")
+        try:  # agents' hooks compare this with what they last saw: no database read until there is mail
+            (Path(self.path).parent / MAIL_STAMP).write_text(str(mid), encoding="utf-8")
+        except OSError:
+            pass
         return mid
+
+    def recipients(self, recipient: str) -> list[str]:
+        """Who a message to an agent, a role (developer, qa, designer) or `all` reaches."""
+        team = [a for a in self.agents() if a["name"] not in ("lead", "human")]
+        if recipient == "all":
+            return ["lead"] + [a["name"] for a in team]
+        by_role = [a["name"] for a in team if (a.get("role") or "") == recipient]
+        return by_role or [recipient]
+
+    def take_from_human(self) -> list[dict]:
+        """Unread messages the person sent on the board, marked read: for a lead that relays them."""
+        with self.conn() as c:
+            rows = [dict(r) for r in c.execute("SELECT * FROM messages WHERE read=0 AND sender='human' ORDER BY id")]
+            if rows:
+                c.execute(f"UPDATE messages SET read=1 WHERE id IN ({','.join(str(r['id']) for r in rows)})")
+        return rows
 
     def inbox(self, agent: str, role: str | None, mark_read: bool = True) -> list[dict]:
         who = [agent] + ([role] if role else []) + ["all"]
@@ -373,8 +393,56 @@ def take_evidence(b: "Board", agent: str, key: str, paths: list) -> tuple[list, 
     return out, ""
 
 
+MAIL_STAMP = "mail.stamp"        # next to board.db: the id of the newest message
+EVIDENCE_MAX = 25 * 1024 * 1024  # bytes per proof file sent from a sandbox
+
+
+def forward(url: str, argv: list[str]) -> None:
+    """In a Docker Sandbox (team.mode: sandbox) the board's database is on the host: send the command to the board
+    server, with the bytes of any --evidence files (the host checks and keeps them as it would locally)."""
+    import base64
+    import urllib.error
+    import urllib.request
+    agent, role = me()
+    if agent == "human":
+        sys.exit("refused: a sandboxed agent must say who it is (SDLC_AGENT)")
+    files = []
+    if "--evidence" in argv:
+        i = argv.index("--evidence") + 1
+        while i < len(argv) and not argv[i].startswith("--"):
+            f = Path(argv[i])
+            if f.is_file() and 0 < f.stat().st_size <= EVIDENCE_MAX:
+                files.append({"arg": i, "name": f.name, "mtime": f.stat().st_mtime,
+                              "data": base64.b64encode(f.read_bytes()).decode()})
+            elif f.is_file() and f.stat().st_size > EVIDENCE_MAX:
+                sys.exit(f"refused: {f} is over {EVIDENCE_MAX // 1048576} MB; save a smaller proof")
+            i += 1
+    body = json.dumps({"agent": agent, "role": role, "argv": argv, "files": files}).encode()
+    req = urllib.request.Request(url.rstrip("/") + "/api/agent", data=body, headers={
+        "Content-Type": "application/json", "X-SDLC-Token": os.environ.get("SDLC_BOARD_TOKEN", "")})
+    try:
+        r = json.loads(urllib.request.urlopen(req, timeout=120).read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            r = json.loads(e.read() or b"{}")
+        except json.JSONDecodeError:
+            r = {}
+        r.setdefault("err", f"board refused the call: HTTP {e.code}")
+        r.setdefault("code", 1)
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"cannot reach the board at {url}: {getattr(e, 'reason', e)} — is board_server.py running on the "
+                 "host, and does the sandbox policy allow its port?")
+    if r.get("out"):
+        sys.stdout.write(r["out"])
+    if r.get("err") or r.get("error"):
+        sys.stderr.write((r.get("err") or r.get("error")).rstrip() + "\n")
+    sys.exit(int(r.get("code", 1)))
+
+
 def main() -> None:
     sys.argv[1:] = take_identity(sys.argv[1:])
+    if os.environ.get("SDLC_BOARD_URL") and not os.environ.get("SDLC_BOARD_DB"):
+        return forward(os.environ["SDLC_BOARD_URL"], sys.argv[1:])
     ap = argparse.ArgumentParser(prog="board", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("show"); s.add_argument("--json", action="store_true")

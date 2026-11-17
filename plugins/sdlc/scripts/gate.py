@@ -187,7 +187,9 @@ def auto(root: Path, cfg: dict, change: Path, kind: str) -> dict:
     else:
         if kind in DOC_KINDS:
             open_gate(root, change.name, kind, quiet=True)
-        r = decide(root, cfg, change, kind, "approve", "approved automatically: YOLO mode is on", who)
+        why = "approved automatically: YOLO mode is on" if yolo(root) else \
+            f"approved automatically: the {kind} gate is set to approve itself (auto_approve in sdlc.yaml)"
+        r = decide(root, cfg, change, kind, "approve", why, who)
     if r.get("error"):
         return resolved(root, cfg, change, kind) or {"decision": "approve", "text": "", "by": who}
     return {"decision": r["decision"], "text": r["text"], "by": who, "yolo": True}
@@ -213,7 +215,7 @@ def ask(root: Path, cfg: dict, change: Path, kind: str, doc: str = "", summary: 
             save(root, change.name, d)
     elif done := resolved(root, cfg, change, kind):
         return done
-    if yolo(root):
+    if yolo(root, kind):
         return _consume(root, change, kind, auto(root, cfg, change, kind))
     open_gate(root, change.name, kind, doc, summary)
     limit = time.time() + 60 * (wait_min if wait_min is not None else float((cfg.get("gates") or {}).get("wait_minutes", 110)))
@@ -222,7 +224,7 @@ def ask(root: Path, cfg: dict, change: Path, kind: str, doc: str = "", summary: 
         r = resolved(root, cfg, change, kind)
         if r:
             return _consume(root, change, kind, r)
-        if yolo(root):  # the human switched YOLO on while this waited
+        if yolo(root, kind):  # the human switched YOLO on while this waited
             return _consume(root, change, kind, auto(root, cfg, change, kind))
         time.sleep(poll)
     return {"decision": "timeout", "text": "", "by": "", "hint": "nobody decided yet — run the same gate.py ask again"}

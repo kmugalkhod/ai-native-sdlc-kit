@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from board import Board, STATUS_LABEL  # noqa: E402
 from sdlc_core import (architecture_problem, audit, changes, find_root, git, header_field, load_config, matches_any,  # noqa: E402
                        portable_cmd, setup_signature, utcnow, yolo)
+import sandbox as SB  # noqa: E402
 import trackers  # noqa: E402
 
 BOARD_CLI = "python3 .sdlc/bin/board.py"
@@ -121,8 +122,10 @@ class AgentRun:
 
     def __init__(self, board: Board, name: str, cwd: Path, prompt: str, model: str, tools: list[str],
                  item_key: str | None, timeout_min: int, mcp: dict | None = None, extra_env: dict | None = None,
-                 add_dirs: list[str] | None = None, plugin_dir: str | list | None = None, stall_min: float = 12):
+                 add_dirs: list[str] | None = None, plugin_dir: str | list | None = None, stall_min: float = 12,
+                 sandbox: dict | None = None):
         self.b, self.name, self.cwd, self.item_key = board, name, cwd, item_key
+        self.sandbox, self.mcp, self.extra_env = sandbox, mcp, dict(extra_env or {})  # sandbox: {"root", "cfg"}
         self.prompt = prompt
         self.cmd = [*(json.loads(os.environ["SDLC_CLAUDE_CMD"]) if os.environ.get("SDLC_CLAUDE_CMD") else ["claude"]),
                     "-p", "--model", model, "--output-format", "stream-json", "--verbose",
@@ -159,6 +162,34 @@ class AgentRun:
             return f"tracker: {n.split('__')[-1]}"
         return None
 
+    def sandbox_cmd(self) -> tuple[list[str], str]:
+        """team.mode: sandbox — bring the agent's sandbox up to date with its worktree here, and the command that runs
+        the same claude session inside it. Raises RuntimeError with what went wrong."""
+        root, cfg = self.sandbox["root"], self.sandbox["cfg"]
+        self.b.upsert_agent(self.name, activity="sandbox: syncing")
+        problem = SB.ensure(root, cfg, self.name)
+        wd = "" if problem else SB.workdir(root, cfg, self.name)
+        if not problem and not wd:
+            problem = (f"could not find the repository clone inside sandbox {SB.name(root, self.name)}; "
+                       "set team.sandbox.workdir in .sdlc/config.json")
+        problem = problem or SB.sync_in(root, self.name, self.cwd, wd)
+        if problem:
+            raise RuntimeError(problem)
+        self.sandbox["wd"] = wd
+        self.prompt = SB.for_sandbox(self.prompt).replace(str(self.cwd), wd)
+        return SB.exec_cmd(root, self.name, SB.claude_argv(self.cmd, self.mcp),
+                           env=SB.env_file(root, self.name, self.extra_env), interactive=True, wd=wd), wd
+
+    def sandbox_back(self) -> None:
+        """After the run: the sandbox's commits come back to the agent's worktree here (also after a failed run:
+        a retry builds on them)."""
+        root = self.sandbox["root"]
+        if self.error:
+            SB.stop_agent(root, self.name)
+        problem = SB.sync_out(root, self.name, self.cwd, self.sandbox["wd"])
+        if problem:
+            self.error = f"{self.error}; {problem}" if self.error else problem
+
     def run(self) -> None:
         started = last = time.time()
         log_dir = Path(self.b.path).parent / "logs"
@@ -180,8 +211,12 @@ class AgentRun:
                 return
         try:
             exe = shutil.which(self.cmd[0]) or self.cmd[0]  # the stand-in may be a list: [python, script]
+            argv = [exe, *self.cmd[1:]]
+            if self.sandbox:
+                argv, _ = self.sandbox_cmd()
+                started = last = time.time()
             with open(err_path, "w", encoding="utf-8", errors="replace") as err:
-                self.proc = subprocess.Popen([exe, *self.cmd[1:]], cwd=self.cwd, env=self.env, stdin=subprocess.PIPE,
+                self.proc = subprocess.Popen(argv, cwd=self.cwd, env=self.env, stdin=subprocess.PIPE,
                                              stdout=subprocess.PIPE, stderr=err, text=True, encoding="utf-8",
                                              errors="replace", bufsize=1, **NEW_GROUP)
                 threading.Thread(target=watchdog, daemon=True).start()
@@ -223,6 +258,11 @@ class AgentRun:
         finally:
             done.set()
             kill_tree(self.proc)  # leftover children (npm, node, uvicorn, browsers) must not hold locks or ports
+            if self.sandbox and self.sandbox.get("wd"):
+                try:
+                    self.sandbox_back()
+                except Exception as e:
+                    self.error = f"{self.error}; {e}" if self.error else str(e)[:500]
             self.b.add_cost(self.name, self.cost)
 
     def stop(self) -> None:
@@ -390,7 +430,7 @@ def architecture_gate(root: Path, cfg: dict, change: Path, a) -> dict | None:
     if status in ("approved", "accepted") and not st.get("feedback_pending") and st.get("result") in ("approved", "proposed"):
         return None  # approved (by architecture-approve, or by hand in the file)
     if status == "proposed" and not st.get("feedback_pending"):
-        if yolo(root):
+        if yolo(root, "architecture"):
             who = yolo_by(root)
             approve_architecture(root, cfg, change, who, YOLO_NOTE.format(who=who))
             log(f"architecture approved automatically ({who})")
@@ -433,7 +473,7 @@ def architecture_gate(root: Path, cfg: dict, change: Path, a) -> dict | None:
     b.event(None, "architect", "design", "architecture proposed: sdlc/ARCHITECTURE.md + sdlc/architecture.png — "
             "waiting for a human to approve before planning")
     audit(root, "architecture-proposed", change=change.name)
-    if yolo(root):
+    if yolo(root, "architecture"):
         who = yolo_by(root)
         approve_architecture(root, cfg, change, who, YOLO_NOTE.format(who=who))
         b.upsert_agent("architect", status="idle", activity="architecture approved automatically (YOLO)")
@@ -909,6 +949,16 @@ Do this:
    {cli} qa-fail {key} "steps to reproduce · expected · actual"
 """
 
+REPLY_PROMPT = """You are {agent}, the {role} on an AI-native SDLC agent team, between assignments. The person wrote
+to you on the team board:
+{messages}
+
+Answer each message now: {cli} reply <id> "your answer". Be brief and concrete. Look at the code, your worktree's git
+log or the board ({cli} show <key>) when the answer needs facts.
+Do not start new work or change code in this run. If a message asks for a change, say in your reply what you would do
+and pass the request to the lead: {cli} ask lead "<the request, with the task key>". Then stop.
+"""
+
 HELP_PROMPT = """You are {agent} on an AI-native SDLC agent team. Your teammate {dev} is BLOCKED on task {key}: {title}
 Their message: "{reason}"
 
@@ -1057,12 +1107,30 @@ class Lead:
                 self.b.event(t["key"], "lead", "system", f"released stale QA claim by {claim} from an earlier run")
                 log(f"{t['key']}: released stale QA claim by {claim}")
         self.sync_bin()
+        self.serve_sandboxes()
         self.b.set_meta(status="running", started_at=utcnow(), integration_branch=self.integration,
                         team={"developers": self.devs, "qa": self.qas, "designers": self.designers})
         if self.design:
             self.start_design_server()
         self.b.event(None, "lead", "system", f"team started: {', '.join(self.designers + self.devs + self.qas)}")
         self.warm(self.devs + self.qas)
+
+    def serve_sandboxes(self) -> None:
+        """team.mode: sandbox — sandboxed agents report through the board server's agent port; start the board if
+        nobody has, and make the token they authenticate with."""
+        if not SB.enabled(self.cfg) or self.a.simulate:
+            return
+        SB.token(self.root)
+        if port_free(SB.agent_port(self.cfg)):
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "board_server.py")], cwd=self.root,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, **NEW_GROUP)
+            for _ in range(40):
+                if not port_free(SB.agent_port(self.cfg)):
+                    break
+                time.sleep(0.25)
+            log(f"board started for the sandboxed agents (agent port {SB.agent_port(self.cfg)})")
+        self.b.event(None, "lead", "system", "sandbox mode: " + ", ".join(
+            (self.t.get("sandbox") or {}).get("roles") or []) + " teammates each run in their own Docker Sandbox")
 
     def start_design_server(self) -> None:
         """Serve the worktrees' design folders on localhost so designer, devs, QA and the human see the mockup."""
@@ -1085,6 +1153,9 @@ class Lead:
 
     def env_for(self, agent: str, role: str) -> dict:
         env = {"SDLC_AGENT": agent, "SDLC_ROLE": role, "SDLC_BOARD_DB": str(self.b.path)}
+        if SB.sandboxed(self.cfg, role) and not self.a.simulate:  # the board's database is not reachable from a VM
+            env = {"SDLC_AGENT": agent, "SDLC_ROLE": role, "SDLC_BOARD_URL": SB.board_url(self.cfg),
+                   "SDLC_BOARD_TOKEN": SB.token(self.root)}
         if self.tracker:
             env.update(self.tracker.mcp_env())
         return env
@@ -1229,7 +1300,8 @@ class Lead:
                            extra_env=self.env_for(agent, role), add_dirs=add_dirs,
                            stall_min=self.t.get("stall_minutes", 12),
                            plugin_dir=[os.environ.get("SDLC_PLUGIN_DIR")] +
-                                      (list(self.d.get("plugin_dirs") or []) if role == "designer" else []))
+                                      (list(self.d.get("plugin_dirs") or []) if role == "designer" else []),
+                           sandbox={"root": self.root, "cfg": self.cfg} if SB.sandboxed(self.cfg, role) else None)
         th = threading.Thread(target=run.run, daemon=True, name=f"{agent}:{t['key']}")
         self.running[agent] = (th, run, t["key"], kind)
         self.b.upsert_agent(agent, status="helping" if kind == "helper" else "designing" if kind == "designer" else "working",
@@ -1414,6 +1486,19 @@ class Lead:
         self.launch(agent, "helper", "helper", t, HELP_PROMPT.format(**ctx), cwd, self.models()["helper"],
                     add_dirs=[str(self.wt(t["assignee"]))], behaviour=t["assignee"])
 
+    def start_reply(self, agent: str, role: str) -> None:
+        """The person wrote to a teammate that is between assignments: answer on the board now, not at its next task."""
+        msgs = self.b.inbox(agent, role)
+        if not msgs:
+            return
+        key = next((m["item_key"] for m in reversed(msgs) if m.get("item_key")), None)
+        lines = "\n".join(f"- #{m['id']} from {m['sender']}" + (f" about {m['item_key']}" if m.get("item_key") else "")
+                          + f": {m['text']}" for m in msgs)
+        prompt = REPLY_PROMPT.format(agent=agent, role=role, messages=lines, cli=BOARD_CLI)
+        self.b.event(key, "lead", "system", f"{agent} is answering your message")
+        # read-only tools and the board, like a helper: an answer, not new work
+        self.launch(agent, "helper", "reply", {"key": key}, prompt, self.wt(agent), self.models().get("helper", "sonnet"))
+
     # ---------------------------------------------------------------- app for QA
     def start_app(self, agent: str, wt: Path, port: int) -> str | None:
         cmd = (self.t["qa"].get("start_cmd") or "").strip()
@@ -1578,7 +1663,7 @@ class Lead:
                 verdict = d.get("qa_by") or ""
                 if verdict.startswith("approved:"):
                     self.merge(d)
-                elif self.d.get("approval") == "auto" or getattr(self.a, "auto_approve_design", False) or yolo(self.root):
+                elif self.d.get("approval") == "auto" or getattr(self.a, "auto_approve_design", False) or yolo(self.root, "design"):
                     self.b.approve_design(d["key"], self.auto_note(), actor="lead")
                 elif time.time() - self._waiting_note > 300:
                     self._waiting_note = time.time()
@@ -1629,6 +1714,11 @@ class Lead:
             pick = (back or todo or [None])[0]
             if pick:
                 self.start_dev(dev, pick)
+        # 5. a teammate with nothing to do whom the person wrote to on the board: a short run to answer
+        for agent in self.idle(self.devs + self.qas + self.designers):
+            role = "developer" if agent in self.devs else "qa" if agent in self.qas else "designer"
+            if any(m["sender"] == "human" for m in self.b.inbox(agent, role, mark_read=False)):
+                self.start_reply(agent, role)
         if self.sync and time.time() - getattr(self, "_last_sync", 0) > self.t["sync_seconds"]:
             self._last_sync = time.time()
             self.sync.run()
@@ -2017,7 +2107,7 @@ class TeamLead(Lead):
                 self.assign_design(d)
             elif d["status"] == "review" and (d.get("qa_by") or "").startswith("approved:"):
                 self.merge_branch(d["branch"], [d])
-            elif d["status"] == "review" and (self.d.get("approval") == "auto" or self.a.auto_approve_design or yolo(self.root)):
+            elif d["status"] == "review" and (self.d.get("approval") == "auto" or self.a.auto_approve_design or yolo(self.root, "design")):
                 self.b.approve_design(d["key"], self.auto_note(), actor="lead")
                 self.merge_branch(d["branch"], [self.b.item(d["key"])])
 
@@ -2476,6 +2566,9 @@ def clear_stale_git_locks(root: Path, older_than: float = 120) -> list:
 
 def cmd_prepare(root: Path, cfg: dict, a) -> None:
     """Start (or restart) an agent-teams session: plan if needed, worktrees, installs, first assignments."""
+    if SB.enabled(cfg):
+        sys.exit("team.mode is sandbox: teammates run in Docker Sandboxes, which only the background runner starts — "
+                 "use Background mode (team.py run), or set team.mode: local in sdlc.yaml for Agent Teams")
     os.environ["SDLC_LOG_STDERR"] = "1"
     a = tl_args(a)
     with contextlib.redirect_stdout(sys.stderr):
@@ -2537,6 +2630,21 @@ def cmd_watch(root: Path, cfg: dict, a) -> None:
         except ValueError:
             seen = {}
         b = Board()
+        if b.meta().get("tl"):  # the person wrote on the board: teammates only see it if the lead relays it now
+            mail = []
+            for m in b.take_from_human():
+                about = f" about {m['item_key']}" if m.get("item_key") else ""
+                for to in b.recipients(m["recipient"]):
+                    mail.append({"to": to, "id": m["id"], "message": (
+                        f"Message from the person on the team board (#{m['id']}{about}): {m['text']}\n"
+                        f"Answer it now: python3 .sdlc/bin/board.py --as {to} reply {m['id']} \"...\" — act on it if it "
+                        "changes your work, then carry on.")})
+            if mail:
+                print(json.dumps({"over_budget": [], "work_waiting": [], "messages": mail,
+                                  "do": "SendMessage each entry's message to its 'to' teammate; an entry for 'lead' is "
+                                        "for you: answer it on the board and act on it. Then start watch again"},
+                                 indent=2))
+                return
         try:  # the supervisor's findings: in act mode the lead relays them, in trial mode they only go to the board
             import supervisor
             told = [f for f in supervisor.check(root, cfg, b) if f["mode"] == "act"]

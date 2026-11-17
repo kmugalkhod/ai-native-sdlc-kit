@@ -101,12 +101,46 @@ def _call(e: dict) -> dict | None:
             "out": out, "cost": ((inp * p[0] + w5m * p[1] + w1h * p[2] + cr * p[3] + out * p[4]) / 1e6) if p else 0.0}
 
 
+def _tool_lines(e: dict, s: dict) -> None:
+    """Remember each tool call, and each one that failed (for the run report's problem list)."""
+    content = (e.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return
+    for x in content:
+        if not isinstance(x, dict):
+            continue
+        if x.get("type") == "tool_use" and x.get("id"):
+            inp = x.get("input") or {}
+            s["tools"][x["id"]] = (x.get("name") or "?", str(inp.get("command") or inp.get("file_path") or "")[:300])
+        elif x.get("type") == "tool_result" and x.get("is_error") and x.get("tool_use_id"):
+            body = x.get("content")
+            text = body if isinstance(body, str) else " ".join(
+                y.get("text", "") for y in body or [] if isinstance(y, dict))
+            name, arg = s["tools"].get(x["tool_use_id"], ("?", ""))
+            s["errors"][x["tool_use_id"]] = {"ts": _ts(e), "tool": name, "arg": arg, "text": text[:400],
+                                             "keys": list(s.get("cur") or [])}
+
+
+def tool_errors(root: Path, since: float = 0.0) -> list[dict]:
+    """Every failed tool call (denied, or an error) by a session working in `root` since `since`, with its agent."""
+    collect(root, since)  # scans the files
+    want = os.path.normcase(os.path.abspath(str(root)))
+    out = []
+    for s in list(_FILES.values()):
+        cwd = os.path.normcase(os.path.abspath(s["cwd"])) if s["cwd"] else ""
+        if not cwd or not (cwd == want or cwd.startswith(want.rstrip("\\/") + os.sep)):
+            continue
+        out += [{**x, "agent": s["agent"] or "lead"} for x in s.get("errors", {}).values() if x["ts"] >= since]
+    return sorted(out, key=lambda x: x["ts"])
+
+
 def _scan(f: Path) -> dict:
     """Incremental: parse only the lines appended since the last call."""
     st = f.stat()
     s = _FILES.get(f)
     if s is None or st.st_size < s["offset"]:
-        s = _FILES[f] = {"offset": 0, "agent": None, "cwd": "", "calls": {}, "head": 0, "cur": []}
+        s = _FILES[f] = {"offset": 0, "agent": None, "cwd": "", "calls": {}, "head": 0, "cur": [], "tools": {},
+                         "errors": {}}
     if st.st_size == s["offset"]:
         return s
     with open(f, "rb") as fh:
@@ -127,6 +161,7 @@ def _scan(f: Path) -> dict:
             k = _keys_of(e)
             if k:
                 s["cur"] = k
+        _tool_lines(e, s)
         c = _call(e)
         if c:
             c["keys"] = list(s.get("cur") or [])

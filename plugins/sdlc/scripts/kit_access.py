@@ -20,7 +20,12 @@ from pathlib import Path
 def rules(kit: Path) -> list[str]:
     p = kit.as_posix()
     p = "/" + p if not p.startswith("/") else p          # "//abs/path" means an absolute path in permission rules
-    return [f"Edit(/{p}/**)", f"Write(/{p}/**)"]
+    return [f"Edit(/{p}/**)"]                            # Edit rules cover every file-editing tool; a Write(path) rule only draws a warning
+
+
+def legacy(kit: Path) -> list[str]:
+    """Rules earlier versions wrote that Claude Code now warns about; always cleaned up."""
+    return [r.replace("Edit(", "Write(", 1) for r in rules(kit)]
 
 
 def main() -> int:
@@ -42,6 +47,7 @@ def main() -> int:
     perms = data.setdefault("permissions", {})
     dirs = perms.setdefault("additionalDirectories", [])
     deny = perms.setdefault("deny", [])
+    deny[:] = [r for r in deny if r not in legacy(kit)]
     if a.remove:
         perms["additionalDirectories"] = [d for d in dirs if Path(d).expanduser().resolve() != kit]
         perms["deny"] = [r for r in deny if r not in rules(kit)]

@@ -10,7 +10,8 @@ agent's config; control bands close the loop by writing the next `intent.md`.
 ```bash
 claude plugin marketplace add kmugalkhod/ai-native-sdlc-kit && claude plugin install sdlc@ai-native-sdlc
 ```
-Then in any folder: `claude` → `/sdlc:loop <your idea>`.
+Then in your app's git repo: `sdlc-hq` (added by `bash install.sh`). The board opens: pick the team, press **Start team**.
+Or, in Claude Code: `/sdlc:loop <your idea>`.
 
 ![The AI-native SDLC loop](docs/loop-diagram.png)
 
@@ -101,6 +102,21 @@ commands:
 
 ## Quick start — one command
 
+**From the board (simplest):**
+```bash
+cd my-app && sdlc-hq
+```
+The first time, it sets the repo up and the board opens on **Welcome**: lead, how many developers and QA agents
+(and their models), Local or Docker Sandbox, and how much the team asks you — one screen, **Create team**. If
+something is missing on your machine, a checklist shows it with the command that fixes it. Then **Start team**,
+describe the feature, and watch. Anything waiting on you shows under **Needs you**; ⚙ changes the team later.
+
+**After a run: the Report tab.** Was it worth it? Tasks done, cost (API prices), minutes, how much was right first
+time, how often QA sent work back or an agent retried, and how often it needed you. Then cost by agent, time per task,
+and the run's problems — escalations, QA fails, agents that stopped, tools blocked by permissions, the same failing
+command repeated — each with what to change next time. In a terminal: `python3 .sdlc/bin/run_report.py` (`--json`).
+
+**From the chat:**
 ```bash
 mkdir my-app && cd my-app && claude
 ```
@@ -240,6 +256,21 @@ python3 .sdlc/bin/team.py status
 
 Commands in `.sdlc/config.json` are made portable at run time: `npm --prefix DIR install` runs inside `DIR`, and
 `.venv/bin/…` becomes `.venv\Scripts\…` on Windows — no per-OS config.
+
+**Sandbox mode (`team.mode: sandbox` in sdlc.yaml, or the board's setup).** Each developer and QA teammate runs in
+its own [Docker Sandbox](https://docs.docker.com/ai/sandboxes/) — a small VM with its own clone of the repo — so it
+works with no permission prompts and cannot touch the rest of the machine. Needs `sbx` (macOS 14+ on Apple silicon,
+Windows 11, Ubuntu 24.04+), `sbx login` and `sbx policy init balanced` once. The lead, the board, the integration
+branch and every merge stay on this machine:
+- before a run, the agent's worktree here (its branch) goes into its sandbox's clone; after the run, the sandbox's
+  commits come back into that worktree (`git fetch sandbox-<name>`), so merges and QA work as in local mode;
+- `board.py` in the VM sends its commands to the board server's **agent port** (`team.sandbox.agent_port`, with a
+  per-project token). The board's own port — approvals, settings, Start — is never opened to sandboxes;
+- QA apps the lead starts and the design preview are reached at `host.docker.internal:<port>`;
+- a sandbox asking for a site its policy blocks shows up in the board's **Needs you** inbox: Allow or Keep blocked.
+
+Runs in Background mode only (`team.py run`); the helper and designer stay on this machine (`team.sandbox.roles`).
+`python3 .sdlc/bin/sandbox.py status` lists the sandboxes; `sandbox.py rm` removes them.
 
 **Designer (UI changes only).** When any task changes what users see, the breakdown adds **D-1 Design**. A
 designer agent, in its own worktree, uses the [impeccable](https://impeccable.style) skill:

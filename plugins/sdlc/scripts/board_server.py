@@ -16,6 +16,7 @@ import re
 import subprocess
 import time
 import sys
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -24,7 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from board import Board  # noqa: E402
 from review import Review  # noqa: E402
 from review_page import REVIEW_PAGE  # noqa: E402
-from sdlc_core import PHASE_KEYS, git, load_config, phase_models, read_controls, write_controls, yolo  # noqa: E402
+from sdlc_core import (GATES, PHASE_KEYS, auto_gates, git, load_config, phase_models, read_controls, read_settings,  # noqa: E402
+                       update_settings, write_controls, yolo)
+import sandbox as SB  # noqa: E402
 
 PAGE = r"""<!doctype html>
 <html lang="en">
@@ -66,7 +69,10 @@ a{color:var(--blue);text-decoration:none} a:hover{text-decoration:underline}
 
 /* ---------- header ---------- */
 header{flex:none;display:flex;align-items:center;gap:14px;padding:12px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
-.brand{display:flex;align-items:center;gap:11px;min-width:0}
+.brand{display:flex;align-items:center;gap:11px;min-width:180px;flex:0 1 300px}
+.brand .sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pills .pill.opt{display:none}
+@media (min-width:1700px){.pills .pill.opt{display:inline-flex}}
 .logo{width:32px;height:32px;border-radius:9px;flex:none;display:grid;place-items:center;color:#fff;font-weight:800;
   background:linear-gradient(140deg,var(--blue),var(--violet));box-shadow:inset 0 0 0 1px rgba(255,255,255,.12)}
 h1{margin:0;font-size:15px;font-weight:700;letter-spacing:-.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -118,6 +124,27 @@ body.hist .compose,body.hist #banner,body.hist .yolo{display:none}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line2);border-radius:12px;padding:10px 16px;
   font-size:13px;box-shadow:var(--shadow);z-index:50;max-width:min(560px,92vw)} .toast:empty{display:none}
 body.rv #banner,body.rv #now,body.rv .shell,body.rv .search{display:none}
+body.rp #banner,body.rp #now,body.rp .shell,body.rp .search,body.rp #reviewView{display:none}
+#reportView{flex:1;min-height:0;overflow-y:auto;padding:18px 22px 40px}
+#reportView[hidden]{display:none}
+.rp-wrap{max-width:1180px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.rp-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap} .rp-head h2{margin:0;font-size:20px} .rp-head .sub{font-size:13px}
+.kpis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+.kpi{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:12px 14px;min-width:0}
+.kpi .v{font-weight:800;font-size:26px;line-height:1.1;letter-spacing:-.02em;font-variant-numeric:tabular-nums} .kpi .l{color:var(--muted);font-size:12px;margin-top:4px}
+.kpi .v small{font-size:13px;color:var(--muted);font-weight:700}
+.kpi.good .v{color:var(--green)} .kpi.warn .v{color:var(--amber)} .kpi.bad .v{color:var(--red)}
+.rp-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:16px;align-items:start}
+.card2{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:14px 16px;min-width:0}
+.card2 h3{margin:0 0 10px;font-size:14px} .card2 h3 small{color:var(--muted);font-weight:500}
+.hbar{display:grid;grid-template-columns:96px minmax(0,1fr) 64px;gap:10px;align-items:center;font-size:12.5px;padding:4px 0}
+.hbar .bar{height:10px} .hbar .bar i{display:block;height:100%;border-radius:99px;background:var(--blue)} .hbar .n{text-align:right;font-variant-numeric:tabular-nums;font-weight:700}
+.rtab{width:100%;border-collapse:collapse;font-size:12.5px} .rtab th{text-align:left;color:var(--muted);font-weight:600;padding:6px 8px;border-bottom:1px solid var(--line)}
+.rtab td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top} .rtab td.num{text-align:right;font-variant-numeric:tabular-nums}
+.prob{display:grid;grid-template-columns:44px minmax(0,1fr);gap:12px;padding:10px 0;border-top:1px solid var(--line)} .prob:first-of-type{border-top:0}
+.prob .c{font-weight:800;font-size:20px;line-height:1;color:var(--amber);text-align:center;padding-top:2px} .prob b{font-size:13.5px} .prob p{margin:3px 0 4px;color:var(--muted);font-size:12.5px;line-height:1.45}
+.prob code{font-size:11.5px;color:var(--muted);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:1100px){.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}.rp-grid{grid-template-columns:1fr}}
 .dot.running,.dot.working{background:var(--green);animation:pulse 1.4s infinite}
 .dot.helping{background:var(--violet);animation:pulse 1.4s infinite}
 .dot.designing{background:var(--pink);animation:pulse 1.4s infinite}
@@ -128,7 +155,7 @@ body.rv #banner,body.rv #now,body.rv .shell,body.rv .search{display:none}
 .bar{height:6px;border-radius:99px;background:var(--raise);overflow:hidden}
 .bar>i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--teal),var(--green));transition:width .5s}
 .prog b{font-size:12.5px;font-variant-numeric:tabular-nums}
-.search{display:flex;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:0 10px;width:280px;height:34px;color:var(--muted)}
+.search{display:flex;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:0 10px;width:240px;height:34px;color:var(--muted);flex:0 1 240px;min-width:120px}
 .search:focus-within{border-color:color-mix(in srgb,var(--blue) 60%,var(--line))}
 .search input{border:0;background:transparent;outline:none;width:100%;color:var(--text)}
 .search kbd{font:11px ui-monospace,monospace;border:1px solid var(--line);border-radius:5px;padding:1px 5px;color:var(--faint)}
@@ -156,7 +183,7 @@ body.rv #banner,body.rv #now,body.rv .shell,body.rv .search{display:none}
 .btn:hover{filter:brightness(1.07)}
 
 /* ---------- shell ---------- */
-.shell{flex:1;min-height:0;display:grid;grid-template-columns:264px minmax(0,1fr) 330px;grid-template-rows:minmax(0,1fr)}
+.shell{flex:1;min-height:0;display:grid;grid-template-columns:286px minmax(0,1fr) 400px;grid-template-rows:minmax(0,1fr)}
 .pane{min-height:0;display:flex;flex-direction:column;border-right:1px solid var(--line)}
 .pane:last-child{border-right:0;border-left:1px solid var(--line)}
 .center{border-right:0}
@@ -279,6 +306,139 @@ select{background:var(--panel2);border:1px solid var(--line);border-radius:9px;h
 .compose input{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--line);border-radius:9px;height:32px;padding:0 10px;outline:none}
 .compose input:focus{border-color:color-mix(in srgb,var(--blue) 60%,var(--line))}
 
+/* ---------- left rail: team cards ---------- */
+.lseg{flex:none;display:flex;gap:2px;margin:12px 12px 4px;padding:3px;border-radius:10px;border:1px solid var(--line);background:var(--panel2)}
+.lseg button{flex:1;height:30px;border:0;border-radius:7px;background:none;color:var(--muted);font-weight:650;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.lseg button[aria-selected="true"]{background:var(--raise);color:var(--text)}
+.lseg .n{font-size:11px;font-weight:600;color:var(--faint)}
+.side .agents{flex:1;min-height:0;max-height:none;padding:8px 12px 14px;display:flex;flex-direction:column;gap:8px}
+.acard{display:block;width:100%;text-align:left;padding:11px 12px;border-radius:11px;border:1px solid var(--line);background:var(--panel2);cursor:pointer;color:inherit;font:inherit;position:relative}
+.acard:hover{border-color:var(--line2)}
+.acard.sel{border-color:var(--blue);background:color-mix(in srgb,var(--blue) 8%,var(--panel2))}
+.acard.needs{border-color:var(--amber);box-shadow:inset 3px 0 0 var(--amber)}
+.acard .r1{display:flex;align-items:center;gap:10px}
+.acard .nm{font-weight:650;display:flex;gap:6px;align-items:baseline;min-width:0}
+.acard .role{color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.acard .t{margin-left:auto;color:var(--faint);font-size:11.5px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.acard .r2{display:flex;align-items:center;gap:6px;margin-top:9px;flex-wrap:wrap}
+.acard .note{margin-top:7px;font-size:12px;line-height:1.4;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+.acard.needs .note{color:var(--amber)}
+.acard .key{font:11px ui-monospace,monospace;color:var(--muted);border:1px solid var(--line2);border-radius:5px;padding:1px 6px}
+.acard .kbd{position:absolute;right:10px;bottom:9px;font:10px ui-monospace,monospace;color:var(--faint)}
+.st{display:inline-flex;align-items:center;gap:6px;height:21px;padding:0 9px;border-radius:99px;font-size:11px;font-weight:700;white-space:nowrap}
+.st::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.st.working{color:var(--blue);background:color-mix(in srgb,var(--blue) 14%,transparent)}
+.st.working::before{animation:pulse 1.4s infinite}
+.st.needs{color:var(--amber);background:color-mix(in srgb,var(--amber) 16%,transparent)}
+.st.idle{color:var(--muted);background:color-mix(in srgb,var(--muted) 14%,transparent)}
+.st.done{color:var(--green);background:color-mix(in srgb,var(--green) 14%,transparent)}
+.av.lead{background:var(--violet)}
+
+/* ---------- right: agent panel ---------- */
+.aph{flex:none;display:flex;align-items:center;gap:12px;padding:14px 14px 12px;border-bottom:1px solid var(--line)}
+.aph .av{width:38px;height:38px;border-radius:10px;font-size:12px}
+.aph .nm{font-weight:700;font-size:14.5px;display:flex;gap:8px;align-items:center}
+.aph .x{margin-left:auto}
+.atabs{flex:none;display:flex;gap:2px;padding:8px 10px;border-bottom:1px solid var(--line)}
+.atabs button{height:30px;padding:0 11px;border:0;border-radius:7px;background:none;color:var(--muted);font-weight:600;cursor:pointer;font-size:12.5px}
+.atabs button[aria-selected="true"]{background:var(--raise);color:var(--text)}
+.atabs button[disabled]{opacity:.4;cursor:default}
+.abody{flex:1;min-height:0;padding:12px 14px}
+.term{background:#070a0e;border:1px solid #1c232d;border-radius:10px;padding:12px 13px;font:12.2px/1.6 ui-monospace,"JetBrains Mono",Menlo,Consolas,monospace;color:#c9d1db;min-height:100%}
+.term .l{white-space:pre-wrap;word-break:break-word}
+.term .l .ts{color:#5f6879;margin-right:8px}
+.term .cmd{color:#e6eaf0} .term .edit{color:#56d364} .term .think{color:#c6a0ff} .term .msg{color:#f5b547} .term .browser{color:#7fb4ff} .term .read{color:#8b95a3}
+.term .cursor{display:inline-block;width:7px;height:13px;background:#7fb4ff;vertical-align:-2px;animation:pulse 1s infinite}
+.kv2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0}
+.kv2 div{padding:9px 10px;border-radius:9px;background:var(--panel2);border:1px solid var(--line)}
+.kv2 span{display:block;font-size:11px;color:var(--faint)} .kv2 b{font-size:13px;font-variant-numeric:tabular-nums}
+.bub{display:flex;flex-direction:column;align-items:flex-start;margin-bottom:10px}
+.bub.me{align-items:flex-end}
+.bub .quote{font-size:11.5px;color:var(--muted);border-left:2px solid var(--line2);padding:1px 0 1px 7px;margin:0 0 4px;max-width:88%}
+.chip.reply{color:var(--blue);border-color:color-mix(in srgb,var(--blue) 40%,var(--line));font-weight:700}
+.bub .w{font-size:11px;color:var(--faint);margin-bottom:3px}
+.bub .b{max-width:88%;padding:8px 11px;border-radius:10px;background:var(--panel2);border:1px solid var(--line);line-height:1.45;white-space:pre-wrap;word-break:break-word}
+.bub.me .b{background:color-mix(in srgb,var(--blue) 14%,var(--panel2));border-color:color-mix(in srgb,var(--blue) 35%,var(--line))}
+.feedwrap{flex:1;min-height:0;display:flex;flex-direction:column}
+.feedh2{flex:none;display:flex;justify-content:flex-end;padding:8px 14px 0}
+.feedh2 label{display:flex;gap:6px;align-items:center;color:var(--muted);font-size:12px;cursor:pointer}
+
+/* ---------- needs-you inbox ---------- */
+.needsbtn{display:inline-flex;align-items:center;gap:8px;height:34px;padding:0 12px;border-radius:10px;border:1px solid var(--amber);cursor:pointer;flex:none;
+  background:color-mix(in srgb,var(--amber) 12%,var(--panel2));color:var(--amber);font-weight:700;font-size:12.5px}
+.needsbtn .cnt{min-width:20px;height:20px;padding:0 6px;border-radius:99px;background:var(--amber);color:#1c1300;display:inline-grid;place-items:center;font-size:11.5px}
+.needsbtn.pulse{animation:needsflash 1.6s ease-out}
+@keyframes needsflash{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--amber) 55%,transparent)}100%{box-shadow:0 0 0 12px transparent}}
+.inbox{position:fixed;top:64px;right:18px;z-index:40;width:min(460px,calc(100vw - 36px));max-height:calc(100vh - 90px);overflow:auto;
+  background:var(--panel);border:1px solid var(--line2);border-radius:14px;box-shadow:var(--shadow)}
+.inbox .ih{position:sticky;top:0;background:var(--panel);display:flex;align-items:center;gap:10px;padding:13px 15px;border-bottom:1px solid var(--line)}
+.inbox .it{padding:13px 15px;border-bottom:1px solid var(--line)}
+.inbox .it:last-child{border-bottom:0}
+.inbox .r{display:flex;gap:10px;align-items:flex-start}
+.inbox .kind{flex:none;font-size:10px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;padding:3px 7px;border-radius:5px}
+.inbox .kind.gate{color:var(--blue);background:color-mix(in srgb,var(--blue) 15%,transparent)}
+.inbox .kind.question{color:var(--amber);background:color-mix(in srgb,var(--amber) 16%,transparent)}
+.inbox .kind.escalated{color:var(--red);background:color-mix(in srgb,var(--red) 15%,transparent)}
+.inbox .kind.design{color:var(--pink);background:color-mix(in srgb,var(--pink) 15%,transparent)}
+.inbox .kind.network{color:var(--amber);background:color-mix(in srgb,var(--amber) 16%,transparent)}
+.vm{font:600 9.5px/1 var(--mono,monospace);letter-spacing:.04em;padding:4px 6px;border-radius:5px;align-self:center;color:var(--muted);border:1px solid var(--line2);vertical-align:1px}
+.inbox .acts{display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap}
+.inbox .empty{padding:28px 16px}
+
+/* ---------- setup (first open, and the ⚙ button) ---------- */
+.box{border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden}
+.crow{display:flex;gap:14px;align-items:flex-start;padding:13px 16px;border-top:1px solid var(--line)}
+.crow:first-child{border-top:0}
+.crow .ic{width:24px;height:24px;border-radius:50%;flex:none;display:grid;place-items:center;font-weight:800;font-size:13px}
+.ic.ok{color:var(--green);background:color-mix(in srgb,var(--green) 15%,transparent)}
+.ic.warn{color:var(--amber);background:color-mix(in srgb,var(--amber) 15%,transparent)}
+.ic.fail{color:var(--red);background:color-mix(in srgb,var(--red) 15%,transparent)}
+.fixline{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.fixline code{font:12.3px ui-monospace,monospace;padding:6px 10px;border-radius:7px;background:var(--panel2);border:1px solid var(--line);max-width:100%;overflow-x:auto;white-space:nowrap}
+.modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:12px 16px 16px}
+.mode{display:flex;flex-direction:column;gap:6px;padding:14px;border-radius:11px;border:1px solid var(--line2);background:var(--panel2);text-align:left;cursor:pointer;color:inherit}
+.mode[aria-pressed="true"]{border-color:var(--blue);background:color-mix(in srgb,var(--blue) 9%,var(--panel2))}
+.mode[disabled]{opacity:.55;cursor:not-allowed}
+.mode b{font-size:15px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.mode .tg{font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px}
+.mode span{color:var(--muted);font-size:13px;line-height:1.45}
+.rrow{display:flex;align-items:center;gap:14px;padding:12px 16px;border-top:1px solid var(--line);flex-wrap:wrap}
+.rrow .who{flex:1 1 220px;min-width:0} .rrow .who b{display:block} .rrow .who small{color:var(--muted);font-size:12px}
+.segm{display:inline-flex;padding:3px;border-radius:9px;border:1px solid var(--line2);background:var(--panel2)}
+.segm button{height:28px;padding:0 12px;border:0;border-radius:6px;background:none;color:var(--muted);font-weight:650;font-size:12px;cursor:pointer}
+.segm button[aria-pressed="true"]{background:var(--raise);color:var(--text)}
+.segm button[disabled]{opacity:.45;cursor:not-allowed}
+.stepper{display:inline-flex;align-items:center;border:1px solid var(--line2);border-radius:9px;overflow:hidden}
+.stepper button{width:32px;height:32px;border:0;background:var(--panel2);color:var(--text);font-size:16px;cursor:pointer}
+.stepper b{min-width:34px;text-align:center;font-variant-numeric:tabular-nums}
+.suinput{width:100%;height:36px;padding:0 10px;border-radius:8px;border:1px solid var(--line2);background:var(--panel2);color:var(--text);font:12.5px ui-monospace,monospace}
+.suarea{width:100%;min-height:130px;padding:12px;border-radius:10px;border:1px solid var(--line2);background:var(--panel2);color:var(--text);font:14px/1.5 inherit;resize:vertical}
+.chiprow{display:flex;gap:8px;flex-wrap:wrap}
+.wm{position:fixed;inset:0;z-index:60;display:grid;place-items:center;padding:16px;background:color-mix(in srgb,#0b0f19 55%,transparent)}
+.wm[hidden]{display:none}
+.wmp{width:min(760px,100%);max-height:calc(100dvh - 32px);display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line2);border-radius:16px;box-shadow:0 24px 70px rgba(0,0,0,.35);overflow:hidden}
+.wmp.sm{width:min(600px,100%)}
+.wmh{display:flex;gap:12px;align-items:flex-start;padding:18px 20px 14px;border-bottom:1px solid var(--line)}
+.wmh h2{margin:0;font-size:20px;letter-spacing:-.01em} .wmh p{margin:4px 0 0;color:var(--muted);font-size:13.5px;line-height:1.45}
+.wmb{flex:1;min-height:0;overflow-y:auto;padding:6px 20px 16px;display:flex;flex-direction:column;gap:14px}
+.wmf{display:flex;align-items:center;gap:12px;padding:12px 20px;border-top:1px solid var(--line);background:var(--panel2)}
+.wmf .note{flex:1;color:var(--muted);font-size:12.5px}
+.wsec h3{margin:12px 0 2px;font-size:14px} .wsec>p{margin:0 0 8px;color:var(--muted);font-size:12.5px}
+.box{border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden}
+.box .rrow:first-child,.box .crow:first-child{border-top:0}
+.msel{height:32px;padding:0 8px;border-radius:8px;border:1px solid var(--line2);background:var(--panel2);color:var(--text);font-weight:600;font-size:12.5px}
+.chooser{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.chooser .mode{padding:11px 12px;gap:4px} .chooser .mode b{font-size:13.5px} .chooser .mode span{font-size:12px}
+.modes.two{grid-template-columns:repeat(2,minmax(0,1fr));padding:0}
+details.more{border:1px solid var(--line);border-radius:12px}
+details.more>summary{cursor:pointer;padding:11px 14px;font-weight:650;font-size:13.5px;list-style:none;display:flex;gap:8px;align-items:center}
+details.more>summary::before{content:"▸";color:var(--muted);transition:transform .15s} details.more[open]>summary::before{transform:rotate(90deg)}
+details.more>summary small{color:var(--muted);font-weight:500}
+details.more .inner{padding:0 14px 14px;display:flex;flex-direction:column;gap:12px}
+.setpill{white-space:nowrap;flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px;border-radius:99px;border:1px solid color-mix(in srgb,var(--red) 45%,var(--line));background:color-mix(in srgb,var(--red) 10%,transparent);color:var(--red);font-weight:700;font-size:12.5px;cursor:pointer}
+@media (max-width:760px){.chooser,.modes.two{grid-template-columns:1fr}}
+
+
 /* ---------- dialog ---------- */
 dialog{border:1px solid var(--line2);background:var(--panel);color:var(--text);border-radius:16px;padding:0;width:min(780px,94vw);max-height:88vh;box-shadow:var(--shadow)}
 dialog::backdrop{background:rgba(5,7,10,.62);backdrop-filter:blur(2px)}
@@ -292,7 +452,7 @@ pre.desc{white-space:pre-wrap;margin:0;font:inherit;color:var(--muted)}
 .kid{display:flex;gap:10px;align-items:center;padding:7px 0;border-bottom:1px solid var(--line);cursor:pointer}
 
 /* ---------- responsive ---------- */
-@media (max-width:1400px){.shell{grid-template-columns:236px minmax(0,1fr) 296px}.search{width:220px}.prog{min-width:150px}}
+@media (max-width:1500px){.shell{grid-template-columns:256px minmax(0,1fr) 350px}.prog{min-width:110px}body:not(.searching) .search{display:none}.runsel{max-width:210px}}
 @media (max-width:1060px){
   body{overflow:auto;height:auto} html{height:auto}
   .shell{display:flex;flex-direction:column}
@@ -317,34 +477,45 @@ pre.desc{white-space:pre-wrap;margin:0;font:inherit;color:var(--muted)}
     <div style="min-width:0"><h1 id="title">Team Board</h1><div class="sub" id="subtitle">loading…</div></div></div>
   <nav class="tabs" role="tablist" aria-label="Board or review">
     <button class="tab" role="tab" data-tab="board" aria-selected="true">Board</button>
-    <button class="tab" role="tab" data-tab="review" aria-selected="false">Review <span class="cnt" id="rvcount" hidden></span></button></nav>
+    <button class="tab" role="tab" data-tab="review" aria-selected="false">Review <span class="cnt" id="rvcount" hidden></span></button>
+    <button class="tab" role="tab" data-tab="report" aria-selected="false">Report</button></nav>
   <select id="runSel" class="runsel" aria-label="Which run" title="Runs: the live one and earlier ones"></select>
   <div class="pills">
     <span class="pill"><span class="dot" id="rundot"></span><b id="runstate">—</b></span>
-    <span class="pill">tracker <b id="tracker">internal</b></span>
-    <span class="pill">branch <b class="mono" id="branch">—</b></span>
-    <span class="pill alert" id="needs" hidden></span>
+    <span class="pill opt">tracker <b id="tracker">internal</b></span>
+    <span class="pill opt">branch <b class="mono" id="branch">—</b></span>
   </div>
   <div class="grow"></div>
+  <button class="setpill" id="setupPill" hidden title="Something the team needs is missing on this machine"></button>
+  <button class="btn ok" id="newRun" title="Tell the team what to build">▶ Start team</button>
+  <button class="btn warn" id="stopRun" hidden title="Stop the run the board started">■ Stop run</button>
   <div class="costbox" id="costTotal" hidden></div>
   <div class="prog" title="Tasks done"><div class="bar"><i id="progbar" style="width:0"></i></div><b id="progtxt">0/0</b></div>
+  <button class="needsbtn" id="inboxBtn" aria-haspopup="dialog" aria-expanded="false" hidden title="Everything waiting on you">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21V4"/><path d="M4 4h12l-2 4 2 4H4"/></svg>
+    Needs you <span class="cnt" id="inboxN">0</span></button>
   <label class="search"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
     <input id="q" placeholder="Search tasks, stories, agents…" aria-label="Search"><kbd>/</kbd></label>
   <button class="yolo" id="yolo" role="switch" aria-checked="false" title="YOLO: no approvals are asked. Pushes to main and production deploys still need you.">YOLO <i></i></button>
-  <button class="icon-btn" id="settings" title="Models per phase" aria-label="Models per phase">
+  <button class="icon-btn" id="settings" title="Team and settings" aria-label="Team and settings">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg></button>
   <button class="icon-btn" id="theme" title="Toggle light / dark" aria-label="Toggle light or dark theme">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
 </header>
+<div class="inbox" id="inbox" role="dialog" aria-label="Needs you" hidden></div>
 <div class="stages" id="stages" aria-label="Where the run is"></div>
 <div class="histnote" id="histnote"></div>
 <div id="banner"></div>
 <div id="now" class="now" aria-live="polite"></div>
 <iframe id="reviewView" title="Review room" hidden></iframe>
+<main id="reportView" hidden aria-label="Run report"></main>
 <div class="shell">
-  <aside class="pane side" aria-label="Epics and stories">
-    <div class="ph">Epics &amp; stories <span class="n" id="sidecount"></span></div>
-    <nav class="nav scroll" id="nav"></nav>
+  <aside class="pane side" aria-label="Team and stories">
+    <div class="lseg" role="tablist" aria-label="Team or stories">
+      <button role="tab" data-left="team" aria-selected="true">Team <span class="n" id="teamcount"></span></button>
+      <button role="tab" data-left="stories" aria-selected="false">Stories <span class="n" id="sidecount"></span></button></div>
+    <div class="agents scroll" id="team"></div>
+    <nav class="nav scroll" id="nav" hidden></nav>
   </aside>
   <section class="pane center" aria-label="Work">
     <div class="toolbar">
@@ -363,12 +534,19 @@ pre.desc{white-space:pre-wrap;margin:0;font:inherit;color:var(--muted)}
       <div id="list" class="list scroll" hidden></div>
     </div>
   </section>
-  <aside class="pane right" aria-label="Team and activity">
-    <div class="ph">Team <span class="n" id="teamcount"></span></div>
-    <div class="agents scroll" id="team"></div>
-    <div class="divider"></div>
-    <div class="ph feedh">Activity <label><input type="checkbox" id="onlymsg"> messages only</label></div>
-    <div class="feed scroll" id="feed" aria-live="polite"></div>
+  <aside class="pane right" aria-label="Agent detail">
+    <div class="aph" id="aph"></div>
+    <div class="atabs" role="tablist" id="atabs" aria-label="Agent views">
+      <button role="tab" data-atab="live" aria-selected="false">Live</button>
+      <button role="tab" data-atab="task" aria-selected="false">Task</button>
+      <button role="tab" data-atab="msgs" aria-selected="false">Messages</button>
+      <button role="tab" data-atab="feed" aria-selected="true">Team feed</button></div>
+    <div class="abody scroll" id="alive" hidden></div>
+    <div class="abody scroll" id="atask" hidden></div>
+    <div class="abody scroll" id="amsgs" hidden></div>
+    <div class="feedwrap" id="feedwrap">
+      <div class="feedh2"><label><input type="checkbox" id="onlymsg"> messages only</label></div>
+      <div class="feed scroll" id="feed" aria-live="polite"></div></div>
     <form class="compose" id="compose">
       <select id="to" aria-label="Recipient"><option value="all">@all</option></select>
       <input id="msg" placeholder="Message the team…" autocomplete="off" aria-label="Message">
@@ -383,6 +561,26 @@ pre.desc{white-space:pre-wrap;margin:0;font:inherit;color:var(--muted)}
   <div class="allrow"><b style="font-size:13px">All phases:</b><span id="allbtns"></span></div>
   <table class="mtable" id="mtable"></table>
   <div class="allrow" style="margin-top:16px"><button class="btn ok" id="msave">Save</button><span class="sub" id="mnote"></span></div></div></dialog>
+<div class="wm" id="setup" role="dialog" aria-modal="true" aria-labelledby="suTitle" hidden><div class="wmp">
+  <div class="wmh"><div class="grow"><h2 id="suTitle">Welcome</h2><p id="suSub"></p></div>
+    <button class="icon-btn" id="suClose" aria-label="Close">✕</button></div>
+  <div class="wmb" id="suBody"></div>
+  <div class="wmf"><span class="note">Saved to <span class="mono">sdlc.yaml</span>. Agents don't start until you press <b>Start team</b>.</span>
+    <button class="btn" id="suSave">Create team</button></div></div></div>
+<div class="wm" id="checks" role="dialog" aria-modal="true" aria-labelledby="ckTitle" hidden><div class="wmp">
+  <div class="wmh"><div class="grow"><h2 id="ckTitle">Get this machine ready</h2><p id="ckSub"></p></div>
+    <button class="icon-btn" data-close="checks" aria-label="Close">✕</button></div>
+  <div class="wmb"><div class="box" id="ckList" style="margin-top:12px"></div></div>
+  <div class="wmf"><span class="note">Run the command in a terminal, then check again.</span>
+    <button class="btn ghost" id="ckAgain">Check again</button><button class="btn" id="ckDone">Done</button></div></div></div>
+<div class="wm" id="startDlg" role="dialog" aria-modal="true" aria-labelledby="stTitle" hidden><div class="wmp sm">
+  <div class="wmh"><div class="grow"><h2 id="stTitle">What should the team build?</h2>
+    <p>Describe it like you would to a colleague. The lead turns it into a spec and a plan, then hands out tasks.</p></div>
+    <button class="icon-btn" data-close="startDlg" aria-label="Close">✕</button></div>
+  <div class="wmb"><textarea class="suarea" id="stIdea" style="margin-top:12px" placeholder="e.g. Let people edit an expense: PUT /api/expenses/{id} with the same validation as POST, and an Edit button in the list"></textarea>
+    <label style="display:flex;gap:8px;align-items:center;font-size:13px"><input type="checkbox" id="stTeam" checked> Team: stories, tasks and several agents <span class="sub">(off: one agent works through the plan)</span></label>
+    <div class="chiprow" id="stSummary"></div></div>
+  <div class="wmf"><span class="note" id="stNote"></span><button class="btn ghost" id="stEdit">Team settings</button><button class="btn ok" id="stGo">Start team</button></div></div></div>
 <div class="toast" id="toast" role="status"></div>
 <dialog id="dlg"><div class="dh"><div style="min-width:0"><div class="sub mono" id="dkey"></div><h2 id="dtitle" style="margin:4px 0 0;font-size:18px;letter-spacing:-.01em"></h2></div>
   <button class="icon-btn" id="dclose" aria-label="Close">✕</button></div><div class="db" id="dbody"></div></dialog>
@@ -391,7 +589,8 @@ const COLS=[["todo","To Do","var(--muted)"],["in_progress","In Progress","var(--
 const LABEL=Object.assign(Object.fromEntries(COLS.map(c=>[c[0],c[1]])),{in_qa:"In QA",review:"Needs approval"});
 const COLOF=st=>st==="review"?"in_qa":st;
 const STORY_COLORS=["var(--violet)","var(--teal)","var(--amber)","var(--blue)","var(--pink)","var(--green)","var(--red)"];
-let S={review:{},stages:{},controls:{},runs:[],items:[],agents:[],events:[],messages:[],meta:{},progress:{},live:{},cost:{},now:0},since=0,view="board",openKey=null,fstory="",lastSig="";
+let S={review:{},stages:{},controls:{},runs:[],items:[],agents:[],events:[],messages:[],meta:{},progress:{},live:{},cost:{},attention:{},now:0},since=0,view="board",openKey=null,fstory="",lastSig="";
+let sel=null,atab="feed",left="team",inboxOpen=false,lastInbox=0;
 const closedEpics=new Set(),closedGroups=new Set();
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -436,7 +635,7 @@ function liveText(a,key){let c;const j=jobOf(a.name);const p=key?(S.progress||{}
   else if(a.activity&&!/^assigned:/.test(a.activity))bits.push(a.activity);
   if(j&&j.started)bits.push(`${dur(S.now-j.started)} on it`);
   return bits.join(" · ")||a.activity||a.status}
-function keepScroll(fn){const ids=["nav","list","team","feed"];const pos={};
+function keepScroll(fn){const ids=["nav","list","team","feed","atask","amsgs"];const pos={};
   ids.forEach(id=>{const e=$(id);if(e)pos[id]=e.scrollTop});
   const cols={};document.querySelectorAll(".cards[data-col]").forEach(c=>cols[c.dataset.col]=c.scrollTop);
   const bx=$("board").scrollLeft;const db=document.querySelector(".db");const dbs=db?db.scrollTop:0;
@@ -459,14 +658,16 @@ function renderHeader(){const m=S.meta,ts=items("task"),d=ts.filter(t=>t.status=
   $("progtxt").textContent=`${d}/${ts.length}`;$("progbar").style.width=(ts.length?100*d/ts.length:0)+"%";
   const esc_=(m.escalated||[]).length,rev=S.items.filter(i=>i.type==="design"&&i.status==="review").length,n=S.review.count??(esc_+rev);
   $("rvcount").hidden=!n;$("rvcount").textContent=n;
-  $("needs").hidden=!n;$("needs").textContent=n?`● ${n} need${n===1?"s":""} you`:"";document.title=(n?`(${n}) `:"")+"Team Board";
+  const ni=inboxItems().length;document.title=(ni?`(${ni}) `:"")+(m.project?`${m.project} · board`:"Team Board");
   renderStages();renderControls();renderRuns()}
 const STICON={done:"✓",waiting:"!",skipped:"–",pending:"",active:""};
 function renderStages(){const st=(S.stages||{}).stages||[];
   $("stages").innerHTML=st.map((x,i)=>`${i?`<span class="sep ${st[i-1].state==="done"?"done":""}"></span>`:""}<button class="stg ${x.state}" ${x.state==="waiting"?`data-stage="${esc(x.key)}"`:""}
     title="${esc(x.label)}: ${esc(x.state)}${x.note?" · "+esc(x.note):""}"><span class="ic">${STICON[x.state]||""}</span>${esc(x.label)}${x.note?` <small>${esc(x.note)}</small>`:""}</button>`).join("");
   $("histnote").textContent=S.view?`You are looking at an earlier run (${S.view}). It is read-only — pick the live run above to act.`:""}
-function renderControls(){const c=S.controls||{};$("yolo").setAttribute("aria-checked",!!c.yolo)}
+function renderControls(){const c=S.controls||{};$("yolo").setAttribute("aria-checked",!!c.yolo);
+  const r=S.run||{};$("stopRun").hidden=!r.alive||!!S.view;$("newRun").hidden=!!r.alive||!!S.view;
+  if(r.alive)$("stopRun").title=`Started from the board ${dur(S.now-r.started)} ago: ${r.idea}`}
 function renderRuns(){const sel=$("runSel"),rs=S.runs||[],sig=JSON.stringify(rs)+(S.view||"");if(sel.dataset.sig===sig)return;sel.dataset.sig=sig;
   sel.innerHTML=(rs.length?"":`<option value="">no runs yet</option>`)+rs.map(r=>`<option value="${r.live?"":esc(r.change)}" ${(r.live&&!S.view)||S.view===r.change?"selected":""}>${r.live?"● live · ":""}${esc(r.change)} — ${esc(r.stage)}</option>`).join("")}
 function renderBanner(){const d=S.items.find(i=>i.type==="design"&&i.status==="review"&&!String(i.qa_by||"").startsWith("approved"));
@@ -485,8 +686,8 @@ function renderBanner(){const d=S.items.find(i=>i.type==="design"&&i.status==="r
 
 /* sidebar */
 function renderNav(){const epics=items("epic"),stories=items("story"),tasks=items("task");
-  $("sidecount").textContent=epics.length?`${epics.length} epic${epics.length>1?"s":""} · ${stories.length} stories`:"";
-  if(!epics.length){$("nav").innerHTML=`<div class="empty">No epics yet.<br>They appear once the plan is made.</div>`;return}
+  $("sidecount").textContent=stories.length||"";
+  if(!epics.length){$("nav").innerHTML=`<div class="empty">${solo()?"Single-agent run:<br>no epics or stories.<br>Use --team to get them.":"No epics yet.<br>They appear once the plan is made."}</div>`;return}
   let h=`<div class="navall${fstory?"":" on"}" data-story="" role="button" tabindex="0">
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
     <span class="grow">All work</span><span class="sub">${tasks.length} tasks</span></div>`;
@@ -550,10 +751,12 @@ function progressBlock(t){const p=(S.progress||{})[t.key];if(!p||t.status!=="in_
   return `<div class="prog-card"><div class="bar"><i style="width:${p.committed?100:Math.max(4,pc)}%"></i></div>
     <div class="prog-meta"><span>${p.files_total?`${p.files_done}/${p.files_total} files`:`${p.changed} files changed`}</span>
     ${p.committed?`<span class="ok">✓ committed</span>`:""}<span class="grow"></span><span title="last change in the worktree">${esc(ago)}</span></div></div>`}
+// the plan is done but no cards exist: the run is single-agent (cards come only from a team breakdown)
+function solo(){const p=((S.stages||{}).stages||[]).find(x=>x.key==="plan");return !!p&&p.state==="done"&&!(S.items||[]).length}
 function preRun(){const st=(S.stages||{}).stages||[],cur=st.find(x=>x.state==="waiting")||st.find(x=>x.state==="active")||st.find(x=>x.state==="pending");
   const w=st.filter(x=>x.state==="waiting").length;
   return `<div class="pre"><h3>${!cur?"Nothing running yet":cur.state==="waiting"?`Now: ${esc(cur.label)} — waiting for you`:cur.state==="active"?`Now: ${esc(cur.label)}`:`Next: ${esc(cur.label)}`}</h3>
-    <p>${S.view?"This run has no saved task board. Its documents are in the Review tab.":"Tasks appear here once the plan is approved. Until then, the stages above show where the run is, and the Review tab has every document the team wrote so far."}</p>
+    <p>${S.view?"This run has no saved task board. Its documents are in the Review tab.":solo()?"This run is in single-agent mode: one agent builds the plan step by step, so there are no story or task cards. The stages above show where it is, and the Review tab has every document. For stories, tasks and a team, start the loop with --team.":"Tasks appear here once the plan is approved. Until then, the stages above show where the run is, and the Review tab has every document the team wrote so far."}</p>
     <ul>${st.map(x=>`<li><span class="stg ${x.state}" style="padding:0"><span class="ic">${STICON[x.state]||""}</span></span><b>${esc(x.label)}</b><span>${esc(x.note||x.state)}</span></li>`).join("")}</ul>
     <button class="btn ${w?"ok":"ghost"}" data-tab="review">${w?`Review &amp; approve (${w})`:"Open Review"}</button></div>`}
 function renderBoard(){const ts=work();
@@ -580,20 +783,107 @@ function renderList(){const ts=work();const groups=[];
      ${g.s?badge(g.s.status):""}<span class="sub">${g.all.filter(t=>t.status==="done").length}/${g.all.length}</span><span class="bar"><i style="width:${pct(g.all)}%"></i></span></div>
      <div class="rows"><div class="row rowh"><span>Key</span><span>Title</span><span>Status</span><span class="hide-s">Dev</span><span class="hide-s">QA</span><span class="hide-s">Notes</span></div>${g.rows.map(row).join("")}</div></div>`).join("")}
 
-/* team + feed */
-function renderTeam(){const ag=S.agents.filter(a=>a.role!=="planner"||a.status==="working");
-  const busy=ag.filter(a=>["working","helping","designing"].includes(a.status)).length;
-  $("teamcount").textContent=ag.length?`${busy} active · ${ag.length}`:"";
-  $("team").innerHTML=ag.map(a=>{const ck=curKey(a);const t=S.items.find(i=>i.key===ck);
-    return `<div class="ag"><div class="av ${esc(a.role)}">${ini(a.name)}</div><div style="min-width:0;flex:1">
-     <div class="nm">${esc(a.name)} <span class="dot ${esc(a.status)}" title="${esc(a.status)}"></span><span class="sub">${esc(a.role)}</span></div>
-     <div class="act" title="${esc(a.activity)}">${["working","helping","designing"].includes(a.status)?
-        `${t?`<a href="#" data-key="${esc(t.key)}" class="mono">${esc(t.key)}</a> `:""}${esc(liveText(a,ck))}`:
-        `<span class="sub">idle</span>${a.activity?` · ${esc(a.activity)}`:""}`}</div></div>
-     <div class="cost">${agentCost(a)}</div></div>`}).join("")||`<div class="empty">No agents yet</div>`;
-  const opts=["all","developer","qa",...S.agents.map(a=>a.name)];const cur=$("to").value;
-  $("to").innerHTML=opts.map(o=>`<option value="${esc(o)}">@${esc(o)}</option>`).join("");$("to").value=opts.includes(cur)?cur:"all";
+/* team: agent cards (the lead first), state from the board and the lead's hooks */
+function agentList(){const out=[],att=(S.attention||{}).lead,lv=(S.live||{}).lead;
+  if(att||lv){const st=att?att.state:"idle";
+    out.push({name:"lead",label:"Lead",role:"your Claude Code session",state:st==="needs"?"needs":st==="working"?"working":"idle",
+      note:att?att.note:(lv?lv.text:""),since:att&&att.since?att.since:null,key:null,lead:true})}
+  const esc_=S.meta.escalated||[];
+  for(const a of S.agents){if(a.role==="planner"&&!BUSY.includes(a.status))continue;
+    const ck=curKey(a),j=jobOf(a.name),busy=BUSY.includes(a.status);
+    const needs=["blocked","needs-human"].includes(a.status)||(ck&&esc_.includes(ck)&&busy===false);
+    out.push({name:a.name,label:a.name,role:a.role,state:needs?"needs":busy?"working":"idle",
+      note:busy||needs?liveText(a,ck):(a.activity||""),since:j&&j.started?j.started:null,key:ck,a})}
+  const rank={needs:0,working:1,idle:2};
+  return out.sort((x,y)=>(y.lead?1:0)-(x.lead?1:0)||rank[x.state]-rank[y.state]||x.name.localeCompare(y.name))}
+const STL={working:"Working",needs:"Needs you",idle:"Idle",done:"Done"};
+function renderTeam(){const ag=agentList(),busy=ag.filter(a=>a.state==="working").length;
+  $("teamcount").textContent=ag.length?`${busy}/${ag.length}`:"";
+  $("team").innerHTML=ag.map((x,i)=>`<button type="button" class="acard ${x.state==="needs"?"needs":""} ${sel===x.name?"sel":""}" data-agent="${esc(x.name)}" aria-pressed="${sel===x.name}">
+     <div class="r1"><span class="av ${x.lead?"lead":esc(x.role)}">${x.lead?"LD":ini(x.name)}</span>
+       <div style="min-width:0"><div class="nm">${esc(x.label)}</div><div class="role">${esc(x.role)}</div></div>
+       <span class="t">${x.since?dur(S.now-x.since):""}</span></div>
+     <div class="r2"><span class="st ${x.state}">${STL[x.state]}</span>${(S.sandbox_roles||[]).includes(x.role)?`<span class="vm" title="Runs in its own Docker Sandbox">SANDBOX</span>`:""}${newReplies(x.name)&&!(sel===x.name&&atab==="msgs")?`<span class="chip reply" title="New answers to you">💬 ${newReplies(x.name)}</span>`:""}${x.key?`<span class="key">${esc(x.key)}</span>`:""}${x.a&&agentCost(x.a)?`<span class="chip cost">$${(((S.cost||{}).agents||{})[x.name]??x.a.cost??0).toFixed(2)}</span>`:""}</div>
+     ${x.note?`<div class="note" title="${esc(x.note)}">${esc(x.note)}</div>`:""}
+     ${i<9?`<span class="kbd" aria-hidden="true">${i+1}</span>`:""}</button>`).join("")||
+    `<div class="empty">No agents yet.<br>They appear when the run starts.</div>`;
+  const opts=["all","lead","developer","qa",...S.agents.map(a=>a.name)];const cur=$("to").value;
+  $("to").innerHTML=opts.map(o=>`<option value="${esc(o)}">@${esc(o)}</option>`).join("");
+  $("to").value=sel&&opts.includes(sel)?sel:opts.includes(cur)?cur:"all";
   const fw=$("fwho").value;$("fwho").innerHTML=`<option value="">Everyone</option>`+S.agents.filter(a=>a.role!=="planner").map(a=>`<option>${esc(a.name)}</option>`).join("");$("fwho").value=fw}
+
+/* right: the selected agent (Live / Task / Messages) or the team feed */
+function lineClass(t){return t.startsWith("$ ")?"cmd":/^(edit|write) /.test(t)?"edit":t.startsWith("💭")?"think":/^(message|✓)/.test(t)?"msg":t.startsWith("browser")?"browser":"read"}
+function renderAgentPane(){const ag=agentList(),x=ag.find(a=>a.name===sel);
+  if(sel&&!x&&S.agents.length){sel=null}
+  document.querySelectorAll("[data-atab]").forEach(b=>{const t=b.dataset.atab;b.disabled=!ag.length&&t!=="feed";
+    b.title=b.disabled?"No agents yet: they appear when the team starts":"";b.setAttribute("aria-selected",t===atab)});
+  ["alive","atask","amsgs"].forEach(id=>$(id).hidden=true);$("feedwrap").hidden=atab!=="feed";
+  if(!x){$("aph").innerHTML=`<div><div class="nm">Team feed</div><div class="sub">Everything the team does and says. Pick an agent on the left for its live view.</div></div>`;
+    if(atab!=="feed"){atab="feed";$("feedwrap").hidden=false}return}
+  $("aph").innerHTML=`<span class="av ${x.lead?"lead":esc(x.role)}">${x.lead?"LD":ini(x.name)}</span>
+    <div style="min-width:0"><div class="nm">${esc(x.label)} <span class="st ${x.state}">${STL[x.state]}</span></div>
+    <div class="sub">${esc(x.role)}${x.a&&x.a.worktree?` · <span class="mono">${esc(x.a.worktree)}</span>`:""}</div></div>
+    <button class="icon-btn x" data-agent="" aria-label="Back to the team feed">✕</button>`;
+  if(atab==="live"){const lv=(S.live||{})[x.name];let rows=(lv&&lv.recent)||[];
+    if(!rows.length)rows=S.events.filter(e=>e.actor===x.name&&["activity","comment","message","qa","merge"].includes(e.kind)).slice(-40).map(e=>({text:e.kind==="activity"?e.text:"💭 "+e.text,ts:e.ts}));
+    $("alive").hidden=false;const box=$("alive"),atBottom=box.scrollHeight-box.scrollTop-box.clientHeight<40;
+    box.innerHTML=`<div class="term" role="log" aria-label="${esc(x.label)} live">${rows.map(r=>`<div class="l"><span class="ts">${esc((r.ts||"").slice(11,19))}</span><span class="${lineClass(r.text)}">${esc(r.text)}</span></div>`).join("")||
+      `<div class="l read">No steps yet.</div>`}${x.state==="working"?`<div class="l"><span class="cursor"></span></div>`:""}</div>`;
+    if(atBottom)box.scrollTop=box.scrollHeight}
+  else if(atab==="task"){$("atask").hidden=false;const t=x.key&&S.items.find(i=>i.key===x.key);
+    if(!t){$("atask").innerHTML=`<div class="empty">${x.lead?"The lead works on the whole change, not one task. Its documents are in Review.":"No task assigned right now."}</div>`}
+    else{const c=((S.cost||{}).tasks||{})[t.key];
+      $("atask").innerHTML=`<div class="sub mono">${esc(t.key)}</div><div style="font-size:15.5px;font-weight:700;margin:3px 0 8px">${esc(t.title)}</div>${badge(t.status)}
+        <div class="kv2"><div><span>Cost so far</span><b>${c?"$"+c.toFixed(2):"—"}</b></div><div><span>QA rounds</span><b>${t.qa_rounds||0}</b></div>
+        <div><span>Branch</span><b class="mono" style="font-size:11.5px">${esc(t.branch||"—")}</b></div><div><span>On it for</span><b>${x.since?dur(S.now-x.since):"—"}</b></div></div>
+        ${(t.acceptance||[]).length?`<div class="sec">Acceptance criteria</div><ul class="ac">${t.acceptance.map(a=>`<li>${esc(a)}</li>`).join("")}</ul>`:""}
+        ${(t.files||[]).length?`<div class="sec">Files it may change</div><div class="mono" style="font-size:12px;line-height:1.7">${t.files.map(esc).join("<br>")}</div>`:""}
+        ${t.description?`<div class="sec">Description</div><pre class="desc">${esc(t.description)}</pre>`:""}
+        <div style="margin-top:14px"><button class="btn ghost" data-key="${esc(t.key)}">Open the card</button></div>`}}
+  else if(atab==="msgs"){$("amsgs").hidden=false;
+    const ms=chatWith(x);seenReplies(x.name);const byId=Object.fromEntries(S.messages.map(m=>[m.id,m]));
+    $("amsgs").innerHTML=ms.map(m=>{const me=m.sender==="human",q=m.reply_to&&byId[m.reply_to];
+      return `<div class="bub ${me?"me":""}"><div class="w">${me?"You":esc(m.sender)}${me&&m.recipient!==x.name?` → @${esc(m.recipient)}`:!me&&m.recipient!=="human"?` → @${esc(m.recipient)}`:""}${m.item_key?` · ${esc(m.item_key)}`:""} · ${ago(m.ts)}</div>
+        ${q?`<div class="quote">↳ ${esc((q.text||"").slice(0,90))}</div>`:""}<div class="b">${esc(m.text)}</div>
+        ${me?`<div class="w">${m.read?"✓ delivered":"waiting for its next step…"}</div>`:""}</div>`}).join("")||
+      `<div class="empty">No messages yet.<br>${x.lead?"Messages to the lead reach it when it finishes its current step.":"Write below: it reaches "+esc(x.name)+" at its next step."}</div>`;
+    $("amsgs").scrollTop=$("amsgs").scrollHeight}}
+function chatWith(x){const roleOf=x.a&&x.a.role||x.role;
+  return S.messages.filter(m=>m.sender===x.name||m.recipient===x.name||(m.sender==="human"&&(m.recipient==="all"||(!x.lead&&m.recipient===roleOf))))}
+const seen={};try{Object.assign(seen,JSON.parse(store.get("sdlc-replies-seen")||"{}"))}catch(e){}
+function newReplies(name){return S.messages.filter(m=>m.sender===name&&m.recipient==="human"&&m.id>(seen[name]||0)).length}
+function seenReplies(name){const last=Math.max(0,...S.messages.filter(m=>m.sender===name&&m.recipient==="human").map(m=>m.id));
+  if(last>(seen[name]||0)){seen[name]=last;try{store.set("sdlc-replies-seen",JSON.stringify(seen))}catch(e){}}}
+function pickAgent(name){sel=name||null;if(sel&&atab==="feed")atab="live";if(!sel)atab="feed";render()}
+
+/* needs you: every decision waiting on a person, in one list */
+function inboxItems(){const out=[],R=(S.review||{}).items||[];
+  const att=(S.attention||{}).lead;
+  if(att&&att.state==="needs")out.push({id:"lead",kind:"question",title:"The lead is waiting for you in Claude Code",detail:att.note,acts:[["msgs","Message the lead","ghost"]]});
+  for(const a of R){
+    if(a.kind==="escalation")out.push({id:a.id,kind:"escalated",title:`${a.key||"A task"} is stuck and was handed to you`,detail:a.title||"Read why, then give the team guidance or stop it.",acts:[["open","Read why","ghost"],["resume","Resume with guidance","warn"]]});
+    else if(a.kind==="design")out.push({id:a.id,kind:"design",title:`Design ${a.key} is ready for your review`,detail:a.title||"",acts:[["open","Open mockup & notes","ghost"],["approve","Approve","ok"]]});
+    else out.push({id:a.id,kind:"gate",title:`${a.name||"A document"} is waiting for your approval`,detail:a.kind==="architecture"?"Nothing is planned until the architecture is approved.":"The run continues once you approve it.",acts:[["open","Open in Review","ghost"],["approve","Approve","ok"]]})}
+  for(const x of S.blocked_sites||[])out.push({id:x.id,kind:"network",title:"A sandboxed agent wants to reach a blocked site",detail:x.text,acts:[["dismiss","Keep blocked","ghost"],["allow","Allow","warn"]]});
+  return out}
+function renderInbox(){const it=inboxItems(),b=$("inboxBtn");b.hidden=!it.length&&!inboxOpen;$("inboxN").textContent=it.length;
+  if(it.length>lastInbox){b.classList.remove("pulse");void b.offsetWidth;b.classList.add("pulse")}lastInbox=it.length;
+  b.setAttribute("aria-expanded",inboxOpen);$("inbox").hidden=!inboxOpen;if(!inboxOpen)return;
+  $("inbox").innerHTML=`<div class="ih"><div class="grow"><b>Needs you · ${it.length}</b><div class="sub">Everything waiting on a person</div></div><button class="icon-btn" data-inbox-close aria-label="Close">✕</button></div>`+
+    (it.map(x=>`<div class="it"><div class="r"><span class="kind ${x.kind}">${esc(x.kind==="gate"?"Approve":x.kind)}</span>
+      <div style="min-width:0"><b>${esc(x.title)}</b>${x.detail?`<div class="sub" style="margin-top:3px">${esc(x.detail)}</div>`:""}</div></div>
+      <div class="acts">${x.acts.map(([a,l,c])=>`<button class="btn ${c}" data-inbox="${esc(a)}" data-iid="${esc(x.id)}">${esc(l)}</button>`).join("")}</div></div>`).join("")||
+     `<div class="empty">Nothing is waiting on you.</div>`)}
+async function inboxAct(action,id){
+  if(action==="open"){inboxOpen=false;setTab("review",id);render();return}
+  if(action==="msgs"){inboxOpen=false;sel="lead";atab="msgs";render();$("msg").focus();return}
+  if(action==="allow"||action==="dismiss"){const r=await postJSON("api/sandbox/approval",{id,option:action});
+    toast(r.error||(action==="allow"?"Allowed. The agent can reach it now.":"Kept blocked."));lastSig="";return}
+  let text="";if(action==="resume"){text=prompt("Guidance for the team:");if(!text)return}
+  const r=await postJSON("api/review/decide",{id,action,text});if(r.error){toast(r.error);return}
+  toast(action==="approve"?"Approved. The run carries on.":"Sent to the team.");lastSig=""}
+
 let lastNowId=0;
 function renderNow(){const want=["comment","qa","merge","message","help","assign","design"];
   const e=[...S.events].reverse().find(x=>want.includes(x.kind)&&!(x.kind==="assign"&&/^task created|^assigned to/.test(x.text)));
@@ -631,15 +921,15 @@ function detail(key){const t=S.items.find(i=>i.key===key);if(!t)return;openKey=k
   if(!$("dlg").open)$("dlg").showModal()}
 
 function render(){keepScroll(()=>{renderHeader();renderBanner();renderNow();renderNav();renderCrumb();renderTeam();
-  view==="board"?renderBoard():renderList();renderFeed();if($("dlg").open&&openKey)detail(openKey)})}
+  view==="board"?renderBoard():renderList();renderAgentPane();if(atab==="feed")renderFeed();renderInbox();if($("dlg").open&&openKey)detail(openKey)})}
 async function poll(){try{if(S.view){const h=await (await fetch("api/history?change="+encodeURIComponent(S.view))).json();
       Object.assign(S,{items:h.items||[],agents:h.agents||[],meta:h.meta||{},messages:h.messages||[],events:h.events||[],progress:{},live:{},
         cost:h.cost||{},review:{},stages:h.stages||{},controls:h.controls||S.controls,runs:h.runs||S.runs});
       const sig=JSON.stringify([h.items,h.stages,S.view]);if(sig!==lastSig){lastSig=sig;render()}return}
     const r=await fetch("api/board?since="+since);const d=await r.json();S.stages=d.stages||{};S.controls=d.controls||{};S.runs=d.runs||[];
-    S.items=d.items;S.agents=d.agents;S.meta=d.meta;S.messages=d.messages;S.progress=d.progress||{};S.live=d.live||{};S.cost=d.cost||{};S.review=d.review||{};S.now=d.now||Date.now()/1000;
+    S.items=d.items;S.agents=d.agents;S.meta=d.meta;S.messages=d.messages;S.progress=d.progress||{};S.live=d.live||{};S.cost=d.cost||{};S.review=d.review||{};S.attention=d.attention||{};S.run=d.run||{};S.blocked_sites=d.blocked_sites||[];S.sandbox_roles=d.sandbox_roles||[];S.now=d.now||Date.now()/1000;
     if(d.events.length){S.events=since?S.events.concat(d.events).slice(-800):d.events;since=d.events[d.events.length-1].id}
-    const sig=JSON.stringify([d.items,d.agents,d.meta,since,d.progress,d.live,d.cost,d.review,d.stages,d.controls,d.runs]);if(sig!==lastSig){lastSig=sig;render()}
+    const sig=JSON.stringify([d.items,d.agents,d.meta,since,d.progress,d.live,d.cost,d.review,d.stages,d.controls,d.runs,d.attention,d.messages.length,d.run,d.blocked_sites,d.sandbox_roles]);if(sig!==lastSig){lastSig=sig;render()}
   }catch(e){$("runstate").textContent="offline";$("rundot").className="dot needs-human"}finally{setTimeout(poll,1500)}}
 
 /* events */
@@ -648,23 +938,47 @@ function setView(v){view=v;document.querySelectorAll(".seg button").forEach(b=>b
 document.addEventListener("click",e=>{
   const rv=e.target.closest("[data-review]");if(rv){e.preventDefault();e.stopPropagation();if($("dlg").open)$("dlg").close();setTab("review",rv.dataset.review);return}
   const tb=e.target.closest("[data-tab]");if(tb){setTab(tb.dataset.tab);return}
+  if(e.target.closest("#rpRefresh")){rpAt=0;loadReport();return}
   const da=e.target.closest("[data-design]");if(da){designAction(da.dataset.dkey,da.dataset.design);return}
   const rs=e.target.closest("[data-resume]");if(rs){resumeTask(rs.dataset.resume);return}
   const sv=e.target.closest(".seg button");if(sv){setView(sv.dataset.view);return}
   const ep=e.target.closest("[data-epic]");if(ep&&!e.target.closest("a")){const k=ep.dataset.epic;closedEpics.has(k)?closedEpics.delete(k):closedEpics.add(k);render();return}
   const gp=e.target.closest("[data-group]");if(gp){const k=gp.dataset.group;closedGroups.has(k)?closedGroups.delete(k):closedGroups.add(k);render();return}
   const st=e.target.closest("[data-story]");if(st){fstory=st.dataset.story;render();return}
-  if(e.target.closest("#needs")){setTab("review",S.review.first||"");return}
+  if(e.target.closest("#inboxBtn")){inboxOpen=!inboxOpen;renderInbox();return}
+  if(e.target.closest("[data-inbox-close]")){inboxOpen=false;renderInbox();return}
+  const ia=e.target.closest("[data-inbox]");if(ia){inboxAct(ia.dataset.inbox,ia.dataset.iid);return}
+  const ag=e.target.closest("[data-agent]");if(ag){pickAgent(ag.dataset.agent);return}
+  const at=e.target.closest("[data-atab]");if(at&&!at.disabled){atab=at.dataset.atab;
+    if(atab!=="feed"&&!sel){const first=agentList()[0];if(first)sel=first.name}  // Live with nobody picked: the agent that needs you, else the busiest
+    render();return}
+  const lf=e.target.closest("[data-left]");if(lf){left=lf.dataset.left;document.querySelectorAll("[data-left]").forEach(b=>b.setAttribute("aria-selected",b.dataset.left===left));
+    $("team").hidden=left!=="team";$("nav").hidden=left!=="stories";store.set("sdlc-board-left",left);return}
   const sg=e.target.closest("[data-stage]");if(sg){setTab("review",STAGE_DOC(sg.dataset.stage));return}
   if(e.target.closest("#yolo")){toggleYolo();return}
-  if(e.target.closest("#settings")){openSettings();return}
+  if(e.target.closest("#settings")){openSetup();return}
+  if(e.target.closest("#newRun")){loadSetup().then(()=>SU&&!SU.onboarded?openSetup():openStart());return}
+  if(e.target.closest("#setupPill")){loadSetup().then(()=>openChecks());return}
+  if(e.target.closest("#suSave")){createTeam();return}
+  if(e.target.closest("#ckAgain")){loadSetup().then(()=>{openChecks($("checks").dataset.then==="start");toast("Checked again")});return}
+  if(e.target.closest("#ckDone")){$("checks").hidden=true;if($("checks").dataset.then==="start")openStart();return}
+  if(e.target.closest("#stGo")){startTeam();return}
+  if(e.target.closest("#stEdit")){$("startDlg").hidden=true;openSetup();return}
+  const cl=e.target.closest("[data-close]");if(cl){$(cl.dataset.close).hidden=true;return}
+  const cp=e.target.closest("[data-copy]");if(cp){navigator.clipboard?.writeText(cp.dataset.copy).then(()=>toast("Copied"),()=>toast(cp.dataset.copy));return}
+  if(e.target.closest("#stopRun")){if(confirm("Stop the run the board started? Committed work stays."))postJSON("api/stop",{}).then(r=>{toast(r.error||r.message);lastSig=""});return}
+  if(e.target.closest("#suClose")){$("setup").hidden=true;return}
+  const su=e.target.closest("[data-su]");if(su&&!su.disabled&&su.tagName!=="SELECT"){e.preventDefault();suAct(su.dataset.su,su.dataset.v);return}
   if(e.target.closest("#setclose")){$("setdlg").close();return}
   const ab=e.target.closest("[data-all]");if(ab){document.querySelectorAll("#mtable select").forEach(s=>s.value=ab.dataset.all);return}
   if(e.target.closest("#msave")){saveModels();return}
   const k=e.target.closest("[data-key]");if(k&&!e.target.closest("a[target]")){e.preventDefault();detail(k.dataset.key)}});
 document.addEventListener("keydown",e=>{
-  if(e.key==="/"&&document.activeElement.tagName!=="INPUT"){e.preventDefault();$("q").focus();return}
-  if(e.key==="Escape"&&document.activeElement===$("q")){$("q").value="";render();$("q").blur();return}
+  const typing=["INPUT","TEXTAREA","SELECT"].includes(document.activeElement.tagName);
+  if(e.key==="/"&&!typing){e.preventDefault();document.body.classList.add("searching");$("q").focus();return}
+  if(e.key==="Escape"&&inboxOpen){inboxOpen=false;renderInbox();return}
+  if(!typing&&/^[1-9]$/.test(e.key)&&!e.metaKey&&!e.ctrlKey){const a=agentList()[+e.key-1];if(a){pickAgent(a.name);return}}
+  if(e.key==="Escape"&&document.activeElement===$("q")){$("q").value="";render();$("q").blur();document.body.classList.remove("searching");return}
   if(e.key==="Enter"||e.key===" "){const t=e.target;if(!t.closest)return;
     const x=t.closest("[data-epic],[data-group],[data-story],[data-key][role=button]");if(x&&x===t){e.preventDefault();x.click()}}});
 async function designAction(key,action){let text="";
@@ -677,7 +991,9 @@ async function resumeTask(key){const text=prompt(`Guidance for the team on ${key
 $("dclose").onclick=()=>{openKey=null;$("dlg").close()};$("dlg").addEventListener("close",()=>openKey=null);
 ["q","fwho","onlymsg"].forEach(id=>$(id).addEventListener("input",render));
 $("compose").onsubmit=async e=>{e.preventDefault();const text=$("msg").value.trim();if(!text)return;$("msg").value="";
-  await fetch("api/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({to:$("to").value,text,task:openKey})});lastSig=""};
+  const to=$("to").value;
+  await fetch("api/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({to,text,task:openKey})});
+  if(agentList().some(a=>a.name===to)){sel=to;atab="msgs"}lastSig="";render()};
 (function theme(){const saved=store.get("sdlc-board-theme");if(saved)document.documentElement.dataset.theme=saved;
   $("theme").onclick=()=>{const cur=document.documentElement.dataset.theme||(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark");
     const nx=cur==="light"?"dark":"light";document.documentElement.dataset.theme=nx;store.set("sdlc-board-theme",nx)}})();
@@ -696,17 +1012,126 @@ function openSettings(){const c=S.controls||{},ch=c.choices||[];
   $("mnote").textContent="";$("setdlg").showModal()}
 async function saveModels(){const models={};document.querySelectorAll("#mtable select").forEach(s=>models[s.dataset.phase]=s.value);
   const r=await postJSON("api/controls",{models});if(r.error){$("mnote").textContent=r.error;return}S.controls=r;openSettings();$("mnote").textContent="Saved. New agent runs use these models.";lastSig=""}
+/* first run: Welcome (pick the team) → checklist, only if something is missing → Start team */
+let SU=null,D=null;
+const MORE_ROLES=[["architect","Architect","Designs the system first, when a change needs it"],["design","Designer","Draws a clickable mockup when there are new screens"],
+  ["review","Reviewers","Security, bugs and spec checks on every change"]];
+const GATE_TXT={intent:"What you asked for, in your words",spec:"What will be built, and how we know it works",architecture:"Components, data and the hard decisions",
+  plan:"Stories and tasks, who does what",design:"New screens, as a clickable mockup",review:"The final review of the whole change"};
+const PRESETS=[["Ask me at every step","You read each document before work goes on. Best for your first runs.",{yolo:false,auto:[]}],
+  ["Only the big decisions","You approve the architecture and the plan; the rest runs by itself.",{yolo:false,auto:["intent","spec","design","review"]}],
+  ["Full auto","Stops only when stuck. Production deploys still need you.",{yolo:true,auto:[]}]];
+const missing=()=>SU?SU.checks.filter(c=>c.status==="fail"&&(c.need==="required"||(D&&D.mode==="sandbox"&&c.name==="Docker Sandboxes"))):[];
+async function loadSetup(){try{const d=await (await fetch("api/setup")).json();if(d&&!d.error)SU=d}catch(e){}setupPill();return SU}
+function setupPill(){const n=SU?SU.checks.filter(c=>c.status==="fail"&&(c.need==="required"||(SU.team.mode==="sandbox"&&c.name==="Docker Sandboxes"))).length:0;
+  const b=$("setupPill");b.hidden=!n;b.textContent=`Setup · ${n} to fix`}
+async function openSetup(){if(!(await loadSetup())){toast("Could not load the settings");return}
+  D={mode:SU.team.mode==="sandbox"&&!SU.sandbox.ok?"local":SU.team.mode,developers:SU.team.developers,qa_agents:SU.team.qa_agents,models:{...SU.models},yolo:SU.yolo,auto:[...SU.auto_approve],commands:{...SU.commands}};
+  $("suTitle").textContent=SU.onboarded?"Team settings":"Welcome";
+  $("suSave").textContent=SU.onboarded?"Save":"Create team";
+  $("suSub").innerHTML=`Set up the AI team for <b>${esc(SU.project)}</b>.${SU.onboarded?"":" You can change all of this later with the ⚙ button."}`;
+  renderSetup();$("setup").hidden=false}
+function preset(){return PRESETS.findIndex(p=>p[2].yolo===D.yolo&&(D.yolo||JSON.stringify([...p[2].auto].sort())===JSON.stringify([...D.auto].sort())))}
+function renderSetup(){const keep=$("suBody").querySelector("details.more");const open=keep&&keep.open;
+  const msel=(phase)=>`<select class="msel" data-su="model" data-v="${phase}" aria-label="Model">${SU.choices.map(c=>`<option ${D.models[phase]===c?"selected":""}>${esc(c)}</option>`).join("")}</select>`;
+  const step=(k,n,min,max,lab)=>`<span class="stepper"><button type="button" data-su="${k}" data-v="-1" aria-label="Fewer ${lab}" ${n<=min?"disabled":""}>−</button><b>${n}</b><button type="button" data-su="${k}" data-v="1" aria-label="More ${lab}" ${n>=max?"disabled":""}>+</button></span>`;
+  const row=(av,cls,name,what,ctl)=>`<div class="rrow"><span class="av ${cls}">${av}</span><div class="who"><b>${name}</b><small>${what}</small></div>${ctl}</div>`;
+  const sbx=SU.sandbox,pi=preset();
+  $("suBody").innerHTML=`<div class="wsec"><h3>Team</h3><p>The lead plans and hands out tasks. Each developer builds one task at a time in its own copy of the repo; QA tests it before review.</p>
+    <div class="box">${row("LD","lead","Lead","Writes the spec and the plan, assigns tasks",msel("spec"))}
+      ${row("DV","developer",`Developers`,"Build tasks, with tests",step("dev",D.developers,1,6,"developers")+msel("build"))}
+      ${row("QA","qa","QA","Test every task in a real browser and the API",step("qa",D.qa_agents,0,3,"QA agents")+msel("qa"))}</div></div>
+  <div class="wsec"><h3>Where agents run</h3><div class="modes two">
+    <button type="button" class="mode" data-su="mode" data-v="local" aria-pressed="${D.mode==="local"}"><b>Local</b><span>On this machine, each in its own git worktree. They ask before risky commands.</span></button>
+    <button type="button" class="mode" data-su="mode" data-v="sandbox" aria-pressed="${D.mode==="sandbox"}" ${sbx.ok?"":"disabled"}><b>Docker Sandbox</b><span>Each agent in its own small VM: no permission prompts, websites blocked until you allow them.</span></button></div>
+    ${sbx.ok?"":`<p class="sub" style="margin:8px 0 0;font-size:12.5px">Docker Sandbox is not ready: ${esc(sbx.why)}. <a href="#" data-su="checks">How to fix</a></p>`}</div>
+  <div class="wsec"><h3>How much should it ask you?</h3><div class="chooser">${PRESETS.map((p,i)=>`<button type="button" class="mode" data-su="preset" data-v="${i}" aria-pressed="${pi===i}"><b>${esc(p[0])}</b><span>${esc(p[1])}</span></button>`).join("")}</div></div>
+  <details class="more" ${open?"open":""}><summary>More options <small>· other roles, each approval, commands</small></summary><div class="inner">
+    <div class="box">${MORE_ROLES.map(([ph,n,w])=>row({architect:"AR",design:"DS",review:"RV"}[ph],ph==="design"?"designer":ph==="review"?"helper":"architect",n,w,msel(ph))).join("")}</div>
+    <div class="box">${SU.gates.map(g=>{const a=D.yolo||D.auto.includes(g);
+      return `<div class="rrow"><div class="who"><b>${esc(g[0].toUpperCase()+g.slice(1))}</b><small>${esc(GATE_TXT[g]||"")}</small></div>
+        <span class="segm" role="group" aria-label="${esc(g)} approval"><button type="button" data-su="gate" data-v="${g}:ask" aria-pressed="${!a}" ${D.yolo?"disabled":""}>Ask me</button><button type="button" data-su="gate" data-v="${g}:auto" aria-pressed="${a}" ${D.yolo?"disabled":""}>Auto</button></span></div>`}).join("")}
+      <div class="rrow"><div class="who"><b>Release</b><small>Deploying to production</small></div><span class="sub">Always asks you</span></div></div>
+    <label style="display:flex;flex-direction:column;gap:5px"><span class="sub">Test command <small>(empty: the lead finds it)</small></span><input class="suinput" id="suTest" value="${esc(D.commands.test)}" placeholder="e.g. .venv/bin/python -m pytest -q"></label>
+    <label style="display:flex;flex-direction:column;gap:5px"><span class="sub">Start command for QA, {port} is filled in</span><input class="suinput" id="suStart" value="${esc(D.commands.start)}" placeholder="e.g. .venv/bin/uvicorn app.main:app --port {port}"></label>
+  </div></details>`}
+function suKeep(){const t=$("suTest"),st=$("suStart");if(t)D.commands.test=t.value;if(st)D.commands.start=st.value}
+async function suSave(){suKeep();const models={...D.models};models.plan=D.models.spec;
+  const r=await postJSON("api/setup",{mode:D.mode,developers:D.developers,qa_agents:D.qa_agents,models,yolo:D.yolo,auto_approve:D.auto,commands:D.commands});
+  if(r.error){toast(r.error);return false}lastSig="";return true}
+function suAct(a,v){suKeep();
+  if(a==="checks"){openChecks();return}
+  else if(a==="mode"){D.mode=v}else if(a==="dev"){D.developers=Math.max(1,Math.min(6,D.developers+ +v))}else if(a==="qa"){D.qa_agents=Math.max(0,Math.min(3,D.qa_agents+ +v))}
+  else if(a==="preset"){const p=PRESETS[+v][2];D.yolo=p.yolo;D.auto=[...p.auto]}
+  else if(a==="gate"){const [g,how]=v.split(":");D.auto=D.auto.filter(x=>x!==g).concat(how==="auto"?[g]:[])}
+  renderSetup()}
+async function createTeam(){const first=!SU.onboarded;if(!(await suSave()))return;$("setup").hidden=true;await loadSetup();
+  if(!first){toast("Saved to sdlc.yaml");return}
+  if(missing().length)openChecks(true);else openStart()}
+function openChecks(thenStart){const bad=SU.checks.filter(c=>c.status==="fail").length;
+  $("ckSub").textContent=bad?"Anything missing is listed with the command that fixes it. Optional tools only matter for the feature named.":"Everything the team needs is here.";
+  $("ckList").innerHTML=[...SU.checks].sort((a,b)=>(a.status==="ok")-(b.status==="ok")).map(c=>`<div class="crow"><span class="ic ${esc(c.status)}">${c.status==="ok"?"✓":c.status==="warn"?"!":"✗"}</span>
+    <div style="min-width:0;flex:1"><div><b>${esc(c.name)}</b> <span class="sub">${esc(c.need)}</span></div><div class="sub" style="font-size:13px">${esc(c.detail)}</div>
+    ${c.fix&&c.status!=="ok"?`<div class="fixline"><code>${esc(c.fix)}</code><button class="btn ghost" data-copy="${esc(c.fix)}">Copy</button></div>`:""}</div></div>`).join("");
+  $("checks").dataset.then=thenStart?"start":"";$("checks").hidden=false}
+function openStart(){const asks=SU?SU.gates.filter(g=>!(SU.yolo||SU.auto_approve.includes(g))):[];
+  if(SU)$("stSummary").innerHTML=[SU.team.mode==="sandbox"?"Docker Sandbox":"Local",`Lead · ${SU.models.spec}`,`${SU.team.developers} developer${SU.team.developers>1?"s":""} · ${SU.models.build}`,
+    `${SU.team.qa_agents} QA · ${SU.models.qa}`,SU.yolo?"Full auto":asks.length?"Asks you at: "+asks.join(", "):"Approves itself"].map(x=>`<span class="chip">${esc(x)}</span>`).join("");
+  $("stNote").textContent="";$("startDlg").hidden=false;setTimeout(()=>$("stIdea").focus(),30)}
+async function startTeam(){const idea=$("stIdea").value.trim();if(!idea){$("stNote").textContent="Describe what to build first.";$("stIdea").focus();return}
+  $("stGo").disabled=true;const r=await postJSON("api/start",{idea,team:$("stTeam").checked});$("stGo").disabled=false;
+  if(r.error){$("stNote").textContent=r.error;return}$("startDlg").hidden=true;$("stIdea").value="";toast(r.message||"The team is starting.");lastSig=""}
+(async()=>{await loadSetup();if(SU&&!SU.onboarded&&!location.hash.startsWith("#review"))openSetup()})();
+document.addEventListener("change",e=>{const m=e.target.closest('select[data-su="model"]');if(m&&D){D.models[m.dataset.v]=m.value}});
+document.addEventListener("keydown",e=>{if(e.key!=="Escape")return;for(const id of ["startDlg","checks","setup"])if(!$(id).hidden&&(id!=="setup"||SU&&SU.onboarded)){$(id).hidden=true;break}});
 $("runSel").addEventListener("change",e=>{S.view=e.target.value||null;since=0;lastSig="";S.events=[];document.body.classList.toggle("hist",!!S.view);
   rvLoaded=false;if(document.body.classList.contains("rv"))setTab("review")});
 let rvLoaded=false;
-function setTab(t,id){document.body.classList.toggle("rv",t==="review");
+function setTab(t,id){document.body.classList.toggle("rv",t==="review");document.body.classList.toggle("rp",t==="report");
+  $("reportView").hidden=t!=="report";if(t==="report")loadReport();
   document.querySelectorAll("[data-tab]").forEach(b=>b.setAttribute("aria-selected",b.dataset.tab===t));
   const f=$("reviewView");f.hidden=t!=="review";
   if(t==="review"){if(!rvLoaded){f.src="review"+(S.view?"?change="+encodeURIComponent(S.view):"")+(id?"#"+encodeURIComponent(id):"");rvLoaded=true}
     else if(id){try{f.contentWindow.location.hash=encodeURIComponent(id)}catch(e){f.src="review#"+encodeURIComponent(id)}}}
-  history.replaceState(null,"",t==="review"?"#review"+(id?"="+encodeURIComponent(id):""):location.pathname+location.search)}
+  history.replaceState(null,"",t==="review"?"#review"+(id?"="+encodeURIComponent(id):""):t==="report"?"#report":location.pathname+location.search)}
 if(store.get("sdlc-board-view")==="list")setView("list");
+if(store.get("sdlc-board-left")==="stories")document.querySelector('[data-left="stories"]').click();
 if(location.hash.startsWith("#review"))setTab("review",decodeURIComponent(location.hash.slice(8)));
+if(location.hash==="#report")setTab("report");
+/* Report: was this run worth it — cost, time, rework, what it needed from you, and what to change */
+let RP=null,rpAt=0;
+async function loadReport(){if(Date.now()-rpAt<5000&&RP){renderReport();return}
+  try{RP=await (await fetch("api/report")).json();rpAt=Date.now()}catch(e){RP={error:"could not load the report"}}renderReport()}
+const money=v=>"$"+(+v||0).toFixed(2);
+function renderReport(){const el=$("reportView");if(!RP||RP.error){el.innerHTML=`<div class="rp-wrap"><p class="sub">${esc(RP&&RP.error||"Loading…")}</p></div>`;return}
+  const s=RP.summary,done=s.done||0,fp=done?Math.round(100*s.first_pass/done):0,max=Math.max(0.0001,...RP.agents.map(a=>a.cost));
+  const k=(v,l,cls="")=>`<div class="kpi ${cls}"><div class="v">${v}</div><div class="l">${l}</div></div>`;
+  el.innerHTML=`<div class="rp-wrap">
+  <div class="rp-head"><h2>Run report</h2><span class="sub">${esc(RP.change||"this run")} · ${esc(RP.status||"")}</span>
+    <span class="grow"></span><button class="btn ghost" id="rpRefresh">Refresh</button></div>
+  <div class="kpis">${k(`${done}<small>/${s.tasks}</small>`,"tasks done",s.tasks&&done===s.tasks?"good":"")}
+    ${k(money(s.cost),"cost (API prices)")}${k(`${Math.round(s.minutes)}<small> min</small>`,"start to last step")}
+    ${k(`${fp}%`,"right first time (no QA fail)",fp>=80?"good":fp>=50?"warn":done?"bad":"")}
+    ${k(s.sent_back+s.retries,"sent back or retried",s.sent_back+s.retries?"warn":"good")}
+    ${k(s.your_approvals+s.your_messages+s.escalated,`needed you <small>· ${s.auto_approvals} approved itself</small>`)}</div>
+  <div class="rp-grid">
+    <div class="card2"><h3>Cost by agent</h3>${RP.agents.filter(a=>a.cost>0).map(a=>`<div class="hbar"><span>${esc(a.name)}</span>
+      <span class="bar"><i style="width:${Math.max(2,100*a.cost/max)}%"></i></span><span class="n">${money(a.cost)}</span></div>`).join("")||`<p class="sub">No model calls counted yet.</p>`}
+      ${Object.keys(s.models||{}).length?`<p class="sub" style="margin:10px 0 0;font-size:12px">By model: ${Object.entries(s.models).sort((a,b)=>b[1]-a[1]).map(([m,c])=>`${esc(m)} ${money(c)}`).join(" · ")}</p>`:""}
+    ${(()=>{const tm=RP.tasks.filter(t=>t.minutes).sort((a,b)=>b.minutes-a.minutes),mx=Math.max(1,...tm.map(t=>t.minutes));
+      return tm.length?`<h3 style="margin-top:18px">Time per task <small>· first step to done</small></h3>${tm.map(t=>`<div class="hbar"><span class="mono">${esc(t.key)}</span>
+        <span class="bar"><i style="width:${Math.max(2,100*t.minutes/mx)}%;background:${t.qa_fails||t.escalated?"var(--amber)":"var(--teal)"}"></i></span><span class="n">${Math.round(t.minutes)} min</span></div>`).join("")}
+        <p class="sub" style="margin:8px 0 0;font-size:12px">Amber: sent back by QA or escalated.</p>`:""})()}</div>
+    <div class="card2"><h3>What to change next time <small>· from this run's problems</small></h3>
+      ${RP.problems.length?RP.problems.map(p=>`<div class="prob"><div class="c">${p.count}×</div><div><b>${esc(p.label)}</b><p>${esc(p.hint)}</p>
+        ${p.examples.map(e=>`<code title="${esc(e.text)}">${esc([e.key,e.agent].filter(Boolean).join(" · "))}${e.key||e.agent?": ":""}${esc(e.text)}</code>`).join("")}</div></div>`).join("")
+      :`<p class="sub">No problems: nothing was sent back, blocked or stuck.</p>`}</div></div>
+  <div class="card2"><h3>Tasks <small>· most expensive first</small></h3><table class="rtab"><thead><tr><th>Task</th><th>Who</th><th>Status</th>
+    <th class="num">Cost</th><th class="num">Minutes</th><th class="num">QA fails</th></tr></thead><tbody>
+    ${RP.tasks.map(t=>`<tr><td><span class="mono">${esc(t.key)}</span> ${esc(t.title)}${t.escalated?` <span class="chip" style="color:var(--red)">escalated</span>`:""}</td>
+      <td>${esc(t.assignee||"–")}</td><td>${esc(t.status.replace("_"," "))}</td><td class="num">${money(t.cost)}</td>
+      <td class="num">${t.minutes==null?"–":Math.round(t.minutes)}</td><td class="num">${t.qa_fails||""}</td></tr>`).join("")||`<tr><td colspan="6" class="sub">No tasks: a single-agent run.</td></tr>`}</tbody></table></div>
+  </div>`}
 poll();
 </script>
 </body>
@@ -795,6 +1220,10 @@ def live_cost(board: Board, root: Path) -> dict:
                 tzinfo=__import__("datetime").timezone.utc).timestamp() - 3600  # the planning before the board, too
         except ValueError:
             since = time.time() - 24 * 3600
+        try:   # a tool that restarts work in this folder (a benchmark reset) writes the moment to count from
+            since = max(since, float((root / ".sdlc" / "state" / "cost-since").read_text().strip()))
+        except (OSError, ValueError):
+            pass
         calls = cost_report.collect(root, since)
         with board.conn() as c:
             rows = c.execute("SELECT ts, text FROM events WHERE kind='assign' AND actor='lead' ORDER BY id").fetchall()
@@ -816,6 +1245,129 @@ def live_cost(board: Board, root: Path) -> dict:
 
 
 _LIVE = {"at": 0.0, "data": {}}
+ONBOARDED = "onboarded.json"  # .sdlc/state/: the person finished the setup screens in this folder
+
+
+def _which(*names: str) -> str | None:
+    import shutil
+    return next((shutil.which(n) for n in names if shutil.which(n)), None)
+
+
+AGENT_BODY_MAX = 40 * 1024 * 1024
+AGENT_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
+
+
+def agent_call(root: Path, db: Path, d: dict) -> tuple[dict, int]:
+    """A board.py command from an agent in a Docker Sandbox (board.py forward). It runs here exactly as the agent's
+    own board.py would locally, as that agent: the same guards apply (agents never act as the human). Evidence
+    bytes are written here first, keeping the file's time, so the freshness check still works."""
+    import base64
+    agent, role, argv = str(d.get("agent") or ""), d.get("role"), d.get("argv")
+    if not AGENT_NAME.fullmatch(agent) or agent == "human":
+        return {"error": "unknown agent"}, 400
+    if role is not None and role not in ("developer", "qa", "designer", "helper"):
+        return {"error": "unknown role"}, 400
+    if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv) or "--as" in argv or "--role" in argv:
+        return {"error": "bad command"}, 400
+    argv = list(argv)
+    inbox = root / ".sdlc" / "state" / "evidence-in" / agent
+    written = []
+    ev = argv.index("--evidence") if "--evidence" in argv else -1
+    for k, f in enumerate(d.get("files") or []):
+        i = f.get("arg")
+        if ev < 0 or not isinstance(i, int) or not ev < i < len(argv):
+            return {"error": "evidence does not match the command"}, 400
+        inbox.mkdir(parents=True, exist_ok=True)
+        target = inbox / f"{int(time.time())}-{k:02d}-{re.sub(r'[^A-Za-z0-9._-]', '_', str(f.get('name') or 'proof'))[:80]}"
+        target.write_bytes(base64.b64decode(f.get("data") or ""))
+        mt = float(f.get("mtime") or time.time())
+        os.utime(target, (mt, mt))
+        argv[i] = str(target)
+        written.append(target)
+    env = {k: v for k, v in os.environ.items() if k not in ("SDLC_BOARD_URL", "SDLC_BOARD_TOKEN")}
+    env.update({"SDLC_AGENT": agent, "SDLC_BOARD_DB": str(db), "PYTHONIOENCODING": "utf-8"})
+    env.pop("SDLC_ROLE", None)
+    if role:
+        env["SDLC_ROLE"] = role
+    try:
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "board.py"), *argv], cwd=root,
+                           env=env, capture_output=True, text=True, timeout=120)
+    finally:
+        for t in written:
+            t.unlink(missing_ok=True)
+    return {"code": r.returncode, "out": r.stdout, "err": r.stderr}, 200
+
+
+_APPROVALS: dict = {"at": 0.0, "items": []}
+
+
+def sandbox_approvals(cfg: dict) -> list[dict]:
+    """Sites a sandboxed agent tried to reach that its policy blocks, waiting for Allow / Dismiss (checked every
+    10 s at most: sbx is a separate program)."""
+    if not SB.enabled(cfg):
+        return []
+    if time.time() - _APPROVALS["at"] > 10:
+        _APPROVALS.update(at=time.time(), items=SB.approvals())
+    return _APPROVALS["items"]
+
+
+def sandbox_status() -> dict:
+    """Whether Docker Sandboxes can run agents here: the sbx CLI, a supported machine, signed in."""
+    import platform
+    sbx = _which("sbx")
+    if not sbx:
+        return {"ok": False, "why": "Docker Sandboxes (sbx) is not installed", "fix": {
+            "Darwin": "brew trust docker/tap && brew install docker/tap/sbx", "Windows": "winget install Docker.sbx"}.get(
+            platform.system(), "curl -fsSL https://get.docker.com | sudo SBX=1 sh")}
+    try:
+        r = subprocess.run([sbx, "ls", "--json"], capture_output=True, text=True, timeout=15)
+    except Exception as e:
+        return {"ok": False, "why": f"sbx did not answer: {e}", "fix": "sbx version"}
+    if r.returncode:
+        err = (r.stderr or r.stdout).strip().splitlines()[-1:] or [""]
+        login = re.search(r"log ?in|sign ?in|auth", err[0], re.I)
+        return {"ok": False, "why": "not signed in to Docker" if login else err[0][:160],
+                "fix": "sbx login && sbx policy init balanced" if login else "sbx version"}
+    return {"ok": True, "why": "installed and signed in", "fix": ""}
+
+
+def setup_checks(root: Path) -> list[dict]:
+    """The machine check on the first screen: doctor's checks that matter before a run, plus the optional tools."""
+    want = {"python", "git", "git repo", "git identity", "config", "kit scripts", "claude CLI", "verify commands", "agent teams"}
+    out = []
+    try:
+        import doctor
+        for c in doctor.run_checks(root, need_claude=True):
+            if c["name"] in want:
+                out.append({**c, "need": "optional" if c["name"] in ("agent teams",) else "required"})
+    except Exception as e:
+        out.append({"name": "kit checks", "status": "warn", "detail": f"could not run: {e}", "fix": "", "need": "required"})
+    npx = _which("npx", "npx.cmd")
+    out.append({"name": "browser for QA", "status": "ok" if npx else "warn", "need": "optional · UI testing",
+                "detail": "Node and npx found: QA can drive a real browser" if npx else "QA tests only the API until Node is installed",
+                "fix": "" if npx else "install Node.js 20+ (https://nodejs.org)"})
+    gh = _which("gh")
+    out.append({"name": "GitHub CLI", "status": "ok" if gh else "warn", "need": "optional · pull requests",
+                "detail": "installed" if gh else "not installed: the team merges locally", "fix": "" if gh else "brew install gh && gh auth login"})
+    sb = sandbox_status()
+    out.append({"name": "Docker Sandboxes", "status": "ok" if sb["ok"] else "warn", "need": "optional · Sandbox mode",
+                "detail": sb["why"], "fix": sb["fix"]})
+    return out
+
+
+def read_attention(root: Path) -> dict:
+    """What the main session (the lead) is doing, written by the kit's hooks: {"lead": {state, note, ts, since}}.
+    A state older than 6 hours is stale (the session was closed)."""
+    try:
+        d = json.loads((root / ".sdlc" / "state" / "attention.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    lead = d.get("lead") or {}
+    try:
+        age = time.time() - datetime.strptime(lead.get("ts", ""), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return {}
+    return {} if age > 6 * 3600 else {"lead": lead}
 _AGENT_RE = re.compile(r"assignments[\\/]+((?:dev|qa)-\d+|designer)-")
 
 
@@ -894,28 +1446,162 @@ def live_activity(root: Path) -> dict:
                 continue
             agent = _first_prompt_agent(head)  # only the first prompt names the teammate (the lead's own
             if not agent:                      # transcript mentions every assignment, so never read names elsewhere)
-                continue
-            last, ts = None, ""
-            for line in reversed(tail.splitlines()):
+                # the session the person talks to: in the project folder itself, not a subagent's transcript
+                if cwd != want or "subagents" in f.parts:
+                    continue
+                agent = "lead"
+            recent = []  # the agent's last steps, oldest first, for the board's Live view
+            for line in tail.splitlines()[1:]:
                 try:
                     d = json.loads(line)
                 except Exception:
                     continue
                 if d.get("type") != "assistant":
                     continue
-                for blk in reversed((d.get("message") or {}).get("content") or []):
-                    last = _describe(blk, str(root))
-                    if last:
-                        break
-                if last:
-                    ts = d.get("timestamp") or ""
-                    break
+                for blk in (d.get("message") or {}).get("content") or []:
+                    t = _describe(blk, str(root))
+                    if t:
+                        recent.append({"text": t, "ts": d.get("timestamp") or ""})
+            recent = recent[-40:]
+            last, ts = (recent[-1]["text"], recent[-1]["ts"]) if recent else (None, "")
             if last and (agent not in out or ts > out[agent]["ts"]):
-                out[agent] = {"text": last, "ts": ts}
+                out[agent] = {"text": last, "ts": ts, "recent": recent}
     except Exception:
         pass
     _LIVE.update(at=time.time(), data=out)
     return out
+
+
+RUN = "board-run.json"  # .sdlc/state/: the lead session the board started (pid, what it was asked)
+HEADLESS_NOTE = ("You were started from the team board, not from a chat: nobody reads this session's output. "
+                 "Never wait for an answer in the chat. Every question for the person goes through the kit's gates and "
+                 "escalations (they appear on the board under Needs you), and messages the person sends on the board "
+                 "reach you when a step ends. Keep going until the change is done or waits on a gate.")
+
+
+def _alive(pid: int) -> bool:
+    if not pid:
+        return False
+    if os.name == "nt":
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+        return str(pid) in r.stdout
+    try:
+        os.kill(pid, 0)
+    except (OSError, ProcessLookupError):
+        return False
+    try:  # a finished child the board started stays a zombie until reaped
+        return os.waitpid(pid, os.WNOHANG) == (0, 0)
+    except ChildProcessError:
+        return True
+
+
+def run_state(root: Path) -> dict:
+    try:
+        d = json.loads((root / ".sdlc" / "state" / RUN).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {**d, "alive": _alive(int(d.get("pid") or 0))}
+
+
+def start_run(root: Path, idea: str, team: bool) -> dict:
+    """Start the lead: a headless Claude Code session running /sdlc:loop in the project, in auto permission mode.
+    Its gates and questions come to the board (Needs you); its steps show on the lead's card."""
+    import shutil
+    idea = " ".join(str(idea or "").split())[:4000]
+    if not idea:
+        return {"error": "describe what to build"}
+    cur = run_state(root)
+    if cur.get("alive"):
+        return {"error": "a run started from the board is still going: stop it first"}
+    exe = shutil.which("claude")
+    if not exe:
+        return {"error": "Claude Code (claude) is not on PATH for the board; start the board from a terminal where it is"}
+    logs = root / ".sdlc" / "state" / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    log_path = logs / f"lead-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"
+    prompt = f"/sdlc:loop {'--team ' if team else ''}{idea}"
+    cmd = [exe, "-p", prompt, "--permission-mode", "auto", "--output-format", "stream-json", "--verbose",
+           "--append-system-prompt", HEADLESS_NOTE]
+    flags = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    with open(log_path, "w", encoding="utf-8") as out:
+        proc = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **flags)
+    who = (git(root, "config", "user.name") or "").strip() or "human"
+    d = {"pid": proc.pid, "started": time.time(), "idea": idea, "team": bool(team), "by": who, "log": str(log_path.relative_to(root))}
+    (root / ".sdlc" / "state" / RUN).write_text(json.dumps(d, indent=2), encoding="utf-8")
+    try:
+        from sdlc_core import audit
+        audit(root, "board-start", by=who + " on the board", idea=idea[:200], team=bool(team))
+    except Exception:
+        pass
+    return {"ok": True, "message": "The lead is starting. Its card shows what it does; anything it needs from you appears under Needs you."}
+
+
+def stop_run(root: Path) -> dict:
+    cur = run_state(root)
+    if not cur.get("alive"):
+        return {"error": "no run started from the board is going"}
+    pid = int(cur["pid"])
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+        else:
+            import signal
+            os.killpg(pid, signal.SIGTERM)
+    except OSError as e:
+        return {"error": f"could not stop it: {e}"}
+    return {"ok": True, "message": "Stopped. Work already committed stays; start again any time."}
+
+
+def save_setup(root: Path, d: dict) -> dict:
+    """The setup screens' choices into sdlc.yaml (the one settings file), then mark this folder as set up."""
+    cfg = load_config(root)
+    choices = cfg.get("model_choices") or ["haiku", "sonnet", "opus"]
+    up: dict = {}
+    try:
+        if "developers" in d:
+            n = int(d["developers"])
+            if not 1 <= n <= 6:
+                return {"error": "developers: 1 to 6"}
+            up["team.developers"] = n
+        if "qa_agents" in d:
+            n = int(d["qa_agents"])
+            if not 0 <= n <= 3:
+                return {"error": "QA agents: 0 to 3"}
+            up["team.qa_agents"] = n
+    except (TypeError, ValueError):
+        return {"error": "team sizes must be numbers"}
+    if "mode" in d:
+        if d["mode"] not in ("local", "sandbox"):
+            return {"error": "mode: local or sandbox"}
+        if d["mode"] == "sandbox" and not sandbox_status()["ok"]:
+            return {"error": "Docker Sandboxes is not ready on this machine: " + sandbox_status()["why"]}
+        up["team.mode"] = d["mode"]
+    for ph, m in (d.get("models") or {}).items():
+        if ph not in PHASE_KEYS or (m and m not in choices):
+            return {"error": f"unknown phase or model: {ph}={m}"}
+        up[f"models.{ph}"] = m or ""
+    if "yolo" in d:
+        up["yolo"] = bool(d["yolo"])
+    if "auto_approve" in d:
+        bad = [g for g in d["auto_approve"] or [] if g not in GATES]
+        if bad:
+            return {"error": f"these gates cannot approve themselves: {', '.join(bad)}"}
+        up["auto_approve"] = ", ".join(g for g in GATES if g in (d["auto_approve"] or []))
+    for k in ("test", "start"):
+        if k in (d.get("commands") or {}):
+            up[f"commands.{k}"] = str(d["commands"][k] or "").strip()[:400]
+    if up:
+        update_settings(root, up)
+    st = root / ".sdlc" / "state"
+    st.mkdir(parents=True, exist_ok=True)
+    who = (git(root, "config", "user.name") or "").strip() or "human"
+    (st / ONBOARDED).write_text(json.dumps({"by": who, "at": time.time()}), encoding="utf-8")
+    try:
+        from sdlc_core import audit
+        audit(root, "setup", by=who + " on the board", **{k: str(v) for k, v in up.items()})
+    except Exception:
+        pass
+    return {"ok": True, "saved": sorted(up)}
 
 
 class QuietServer(ThreadingHTTPServer):
@@ -926,6 +1612,59 @@ class QuietServer(ThreadingHTTPServer):
         if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):  # aborted / reset / broken pipe
             return
         super().handle_error(request, client_address)
+
+
+class AgentHandler(BaseHTTPRequestHandler):
+    """The only door sandboxed agents get (team.sandbox.agent_port): POST /api/agent with the project's agent token.
+    The board itself (approvals, settings, Start) stays on its own port, which sandboxes are never allowed to reach."""
+    root: Path | None = None
+    db: Path | None = None
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        import hmac
+        if urlparse(self.path).path != "/api/agent":
+            return self._json({"error": "not found"}, 404)
+        tok = self.root / ".sdlc" / "state" / SB.TOKEN if self.root else None
+        given = self.headers.get("X-SDLC-Token") or ""
+        if not tok or not tok.is_file() or not given or \
+                not hmac.compare_digest(given, tok.read_text(encoding="utf-8").strip()):
+            return self._json({"error": "not allowed"}, 403)
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > AGENT_BODY_MAX:
+            return self._json({"error": "too large"}, 413)
+        try:
+            d = json.loads(self.rfile.read(n) or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self._json({"error": "bad json"}, 400)
+        if not isinstance(d, dict):
+            return self._json({"error": "bad json"}, 400)
+        r, code = agent_call(self.root, self.db, d)
+        return self._json(r, code)
+
+
+def serve_agents(host: str, port: int, root: Path, db: Path) -> None:
+    import threading
+    AgentHandler.root, AgentHandler.db = root, db
+    try:
+        srv = QuietServer((host, port), AgentHandler)
+    except OSError:
+        print(f"agent port {port} is taken: sandboxed agents cannot report (set team.sandbox.agent_port)", flush=True)
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1018,6 +1757,11 @@ class Handler(BaseHTTPRequestHandler):
                 snap["meta"] = {"project": self.root.name, **snap["meta"]}
             snap["progress"] = live_progress(self.board, self.root, self.cfg) if self.root else {}
             snap["live"] = live_activity(self.root) if self.root else {}
+            snap["attention"] = read_attention(self.root) if self.root else {}
+            snap["run"] = run_state(self.root) if self.root else {}
+            cfg = load_config(self.root) if self.root else {}
+            snap["blocked_sites"] = sandbox_approvals(cfg) if self.root else []
+            snap["sandbox_roles"] = ((cfg["team"].get("sandbox") or {}).get("roles") or []) if SB.enabled(cfg) else []
             snap["cost"] = live_cost(self.board, self.root) if self.root else {}
             snap["review"] = self.review_summary()
             snap.update(self.run_info())
@@ -1032,6 +1776,28 @@ class Handler(BaseHTTPRequestHandler):
             self._json(snap)
         elif u.path == "/api/controls":
             self._json(self.controls())
+        elif u.path == "/api/report":
+            if not self.root:
+                return self._json({"error": "no project here"}, 404)
+            try:
+                import run_report
+                return self._json(run_report.build(self.root, self.board, live_cost(self.board, self.root)))
+            except Exception as e:
+                return self._json({"error": f"report failed: {e}"[:300]}, 500)
+        elif u.path == "/api/setup":
+            if not self.root:
+                return self._json({"error": "no project"}, 404)
+            cfg = load_config(self.root)
+            st = read_settings(self.root)
+            self._json({"onboarded": (self.root / ".sdlc" / "state" / ONBOARDED).is_file(),
+                        "checks": setup_checks(self.root), "sandbox": sandbox_status(),
+                        "yolo": yolo(self.root), "auto_approve": auto_gates(self.root), "gates": list(GATES),
+                        "models": {m["phase"]: m["model"] for m in phase_models(self.root)},
+                        "choices": cfg.get("model_choices") or ["haiku", "sonnet", "opus"],
+                        "team": {"developers": cfg["team"]["developers"], "qa_agents": cfg["team"]["qa_agents"],
+                                 "mode": cfg["team"].get("mode") or "local"},
+                        "commands": {"test": cfg["verify"].get("test") or "", "start": cfg["team"]["qa"].get("start_cmd") or ""},
+                        "project": self.root.name, "settings_file": str(self.root / "sdlc.yaml"), "raw": st})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -1052,10 +1818,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def review_summary(self) -> dict:
         try:
-            needs = [a["id"] for a in self.review.artifacts() if a["needs"]] if self.review else []
+            arts = [a for a in self.review.artifacts() if a["needs"]] if self.review else []
         except Exception:
-            needs = []
-        return {"count": len(needs), "first": needs[0] if needs else ""}
+            arts = []
+        needs = [a["id"] for a in arts]
+        items = [{"id": a["id"], "name": a.get("name", ""), "kind": a.get("kind", ""), "agent": a.get("agent", ""),
+                  "key": a.get("key", ""), "title": a.get("title", ""), "status": a.get("status", "")} for a in arts]
+        return {"count": len(needs), "first": needs[0] if needs else "", "items": items}
 
     def review_get(self, path: str, q: dict):
         if not self.review:
@@ -1083,6 +1852,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/sandbox/approval":
+            d = self._body() or {}
+            problem = SB.respond(str(d.get("id") or ""), str(d.get("option") or ""))
+            _APPROVALS["at"] = 0.0
+            return self._json({"error": problem} if problem else {"ok": True}, 400 if problem else 200)
         if path == "/api/controls":
             if not self.root:
                 return self._json({"error": "no project"}, 404)
@@ -1101,6 +1875,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "nothing to change"}, 400)
             write_controls(self.root, by=((git(self.root, "config", "user.name") or "").strip() or "human") + " on the board", **upd)
             return self._json(self.controls())
+        if path in ("/api/start", "/api/stop"):
+            if not self.root:
+                return self._json({"error": "no project"}, 404)
+            d = self._body() or {}
+            r = start_run(self.root, d.get("idea") or "", d.get("team", True)) if path == "/api/start" else stop_run(self.root)
+            return self._json(r, 400 if r.get("error") else 200)
+        if path == "/api/setup":
+            if not self.root:
+                return self._json({"error": "no project"}, 404)
+            d = self._body()
+            if d is None:
+                return self._json({"error": "bad json"}, 400)
+            r = save_setup(self.root, d)
+            return self._json(r, 400 if r.get("error") else 200)
         if path in ("/api/review/chat", "/api/review/decide"):
             if not self.review:
                 return self._json({"error": "review needs a project folder"}, 404)
@@ -1165,6 +1953,7 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int)
     ap.add_argument("--db")
+    ap.add_argument("--agent-port", type=int, help="port for sandboxed agents (default team.sandbox.agent_port; 0 = off)")
     a = ap.parse_args()
     port = a.port
     if not port:
@@ -1196,6 +1985,10 @@ def main() -> None:
         except Exception:
             sys.exit(f"port {port} is taken by another program; set ports.board in sdlc.yaml (or pass --port N)")
     print(f"team board: http://{a.host}:{port}   (db {Handler.board.path})", flush=True)
+    ap_port = a.agent_port if a.agent_port is not None else \
+        int(((Handler.cfg.get("team") or {}).get("sandbox") or {}).get("agent_port") or 0)
+    if ap_port and Handler.root:
+        serve_agents(a.host, ap_port, Handler.root, Path(Handler.board.path))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

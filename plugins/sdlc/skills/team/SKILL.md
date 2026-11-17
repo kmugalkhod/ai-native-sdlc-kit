@@ -19,7 +19,11 @@ teammates and bring the human in when it says so. Never do teammates' work yours
 decide for the human.
 
 ## 0. Mode
-Run `python3 -c "import os;print(os.environ.get('CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS',''))"`.
+Run `python3 .sdlc/bin/sandbox.py status` (its first line is `team.mode: local|sandbox`) and
+`python3 -c "import os;print(os.environ.get('CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS',''))"`.
+- `team.mode: sandbox` → **Background mode** (at the end), always: each developer and QA teammate runs in its own
+  Docker Sandbox, which only the background runner can start. Say so in one line. If `sandbox.py status` names a
+  problem (sbx missing, not signed in), give the user its fix and stop.
 - `1` → Agent Teams mode (below). This is the fast mode.
 - anything else, or `--background` in the arguments → tell the user in two lines that Agent Teams is off and give the
   setting to enable it (`"env": {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"}` in `~/.claude/settings.json`, then
@@ -96,7 +100,9 @@ python3 .sdlc/bin/team.py next <change> --done <that teammate's name>      # tim
 ```bash
 python3 .sdlc/bin/team.py watch <change>      # run_in_background: true
 ```
-It exits when the supervisor (in `act` mode) has something for a teammate (`supervisor` → SendMessage each
+It exits when the person wrote on the board (`messages` → SendMessage each entry's `message` to its `to`
+teammate, word for word; an entry for `lead` is for you: answer it with `board.py --as lead reply <id> "..."` and act
+on it), when the supervisor (in `act` mode) has something for a teammate (`supervisor` → SendMessage each
 entry's `message` to its `to`; for `lead` entries run its `do`), when handed-in work is waiting for an idle QA teammate (`work_waiting` → run `next <change>` without
 `--done` and relay), or when a teammate is past its time budget (from `.sdlc/config.json`: `team.run_timeout_minutes` for developers,
 `team.qa.minutes_per_task` × tasks for QA), or after 30 minutes with an empty list. For each `over_budget` entry,
