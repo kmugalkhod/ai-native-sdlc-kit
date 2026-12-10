@@ -7,3 +7,6 @@ __pycache__/
 venv/
 node_modules/
 .pytest_cache/
+
+# personal AI-native SDLC settings
+sdlc.yaml

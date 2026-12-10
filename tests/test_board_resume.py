@@ -131,5 +131,12 @@ dead("You have hit your usage limit", auto=[time.time() - 700])
 check("…then tries again", B.watch_lead_once(root, Stages("active"), b) == "resumed")
 dead("", stopped=True)
 check("a run the person stopped is never restarted", B.watch_lead_once(root, Stages("active"), b) == "idle")
+# a board belongs to one project
+other = Path(tempfile.mkdtemp(prefix="sdlc-other-")) / "voiceloom"
+(other / ".git").mkdir(parents=True)
+(st / B.RUN).unlink()
+r = B.start_run(root, f"Add pacing. Repo: {other} - build there", True)
+check("a request naming another repository is refused, with the command to open its board",
+      "another repository" in r.get("error", "") and f"cd {other}" in r.get("error", ""), r)
 print("\nALL PASS" if not fails else f"\n{fails} FAILED")
 sys.exit(1 if fails else 0)
