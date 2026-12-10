@@ -23,6 +23,7 @@ switches **YOLO** (no approvals) and picks the **model per phase** there. Start 
 0. **YOLO on** (check `python3 .sdlc/bin/gate.py yolo` just before the gate): run the same `ask` command in the foreground
    instead (no run_in_background). It returns `approve` with `"yolo": true` at once. Say the one ⚡ line from step 3 and go
    straight on in the same turn — no "Approve it in the Review tab" line, and never end your turn at a gate.
+   **Started from the board (your instructions say nobody reads this session's output):** never background a gate and never end your turn at one, because the session exits when the turn ends. Run the same `ask` in the foreground with `--wait 9`, and run it again on `timeout`, until it returns a decision.
 1. Run, with run_in_background: true and timeout 7200000:
    `python3 .sdlc/bin/gate.py ask <change-folder> <kind> --doc <path of the artifact> --summary "<3–6 line summary>"`
 2. In the same reply show that summary and one line: "Approve it in the Review tab (<board URL>), or reply here:

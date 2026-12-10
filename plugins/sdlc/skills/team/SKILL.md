@@ -45,6 +45,7 @@ named dependencies (depend on an interface or API contract, not the whole featur
 `plan` the **gate way** (below): "Start the team on this breakdown?" On changes: edit `<change>/breakdown.json` with
 their words, then run `plan` again (it reloads while no work has started).
 
+**Started from the board (your instructions say nobody reads this session's output):** never background a gate and never end your turn at one, because the session exits when the turn ends. Run the same `ask` in the foreground with `--wait 9`, and run it again on `timeout`, until it returns a decision.
 **The gate way — one answer, from the board OR the chat.** Every human decision here goes through
 `python3 .sdlc/bin/gate.py ask <change> <kind>` run with run_in_background: true (timeout 7200000), where kind is
 `plan`, `architecture`, `design:<KEY>` or `escalated:<KEY>`. In the same reply tell the user in one or two lines what

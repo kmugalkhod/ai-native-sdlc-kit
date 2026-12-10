@@ -200,7 +200,17 @@ class Review:
         if (ch / "breakdown.json").is_file() or tasks:
             add("plan", "Plan", "done", f"{len(tasks)} tasks" if tasks else "")
         else:
-            doc("plan", "Plan", "plan.md")
+            # a team run: after the plan is approved the planner splits it into stories and tasks; nothing is built
+            # until those exist, so the run is still in Plan, not in Build
+            try:
+                team_run = bool(json.loads((self.root / ".sdlc" / "state" / "board-run.json").read_text(encoding="utf-8")).get("team"))
+            except (OSError, ValueError):
+                team_run = False
+            splitting = team_run and ch.name == self.current_change() and fs("plan.md") in ok
+            if splitting:
+                add("plan", "Plan", "active", "splitting into stories and tasks")
+            else:
+                doc("plan", "Plan", "plan.md")
         if designs:
             w = any(d["status"] == "review" and not str(d.get("qa_by") or "").startswith("approved") for d in designs)
             dn = all(d["status"] == "done" or str(d.get("qa_by") or "").startswith("approved") for d in designs)
@@ -213,7 +223,7 @@ class Review:
             add("qa", "QA", "done" if done_t == len(tasks) else "active" if inq or done_t else "pending",
                 f"{inq} testing" if inq else "")
         else:
-            add("build", "Build", "active" if fs("plan.md") in ok else "pending")
+            add("build", "Build", "active" if fs("plan.md") in ok and not any(s["key"] == "plan" and s["state"] == "active" for s in st) else "pending")
             add("qa", "QA", "pending")
         doc("review", "Review", "review.md")
         if (g.get("review") or {}).get("status") == "approved" or fs("review.md") in ok:
@@ -330,16 +340,101 @@ class Review:
         elif a["kind"] == "escalation":
             ch = self.change_dir(a["change"])
             esc = ch / "ESCALATION.md" if ch else None
-            reason = ""
             try:
-                reason = self.board.escalation_reason(a["key"]) or ""
-            except Exception:
-                pass
-            res["content"] = (f"# {a['key']} is waiting for you\n\n**{a.get('title', '')}**\n\n" + (reason or "")
-                              + ("\n\n" + esc.read_text(encoding="utf-8", errors="replace") if esc and esc.is_file() else ""))
+                brief = self.escalation_brief(a)
+            except Exception:  # never leave the person with a blank page: fall back to the bare reason
+                try:
+                    brief = (f"# {a['key']} is waiting for you\n\n**{a.get('title', '')}**\n\n"
+                             + (self.board.escalation_reason(a["key"]) or ""))
+                except Exception:
+                    brief = f"# {a['key']} is waiting for you\n\n**{a.get('title', '')}**"
+            res["content"] = brief + ("\n\n" + esc.read_text(encoding="utf-8", errors="replace")
+                                      if esc and esc.is_file() else "")
         elif a["kind"] == "plan":
             res["content"] = self._plan_md(a["path"])
         return res
+
+    # ---------- why a task is waiting for a person ----------
+    def escalation_brief(self, a: dict) -> str:
+        """What a person needs to answer an escalation, read from the task's own history: what stopped it in the
+        agents' words, what was already tried, the follow-up addressed to them, and the tasks stuck on the same cause.
+        "Still blocked after team help" alone tells the person nothing they can act on."""
+        b, key = self.board, a["key"]
+        person = lambda who: "board" in who.lower() or who.lower().startswith(("yolo", "human"))  # noqa: E731
+        num = lambda k: (k.split("-")[0], int(k.split("-")[1])) if k.split("-")[-1].isdigit() else (k, 0)  # noqa: E731
+        plural = lambda n: f"{n} time" + ("" if n == 1 else "s")  # noqa: E731
+        reason = b.escalation_reason(key) or ""
+        ev = b.events(item_key=key, limit=400)
+        said, seen = [], set()
+        for e in reversed(ev):  # each agent's latest own words
+            t, who = e.get("text") or "", e.get("actor") or ""
+            if e.get("kind") == "status" and "→ Blocked:" in t and who and who != "lead" and who not in seen \
+                    and not person(who):
+                why = t.split("→ Blocked:", 1)[1].strip()
+                if why and not why.startswith("ESCALATED"):
+                    seen.add(who)
+                    said.append((who, why))
+        lead_note = next(((e.get("text") or "")[5:].strip() for e in reversed(ev) if e.get("actor") == "lead"
+                          and e.get("kind") == "comment" and (e.get("text") or "").startswith("Lead:")), "")
+        resumes = [(e.get("text") or "") for e in ev if (e.get("text") or "").startswith("RESUMED by ")]
+        helps = sum(1 for e in ev if e.get("kind") == "assign" and "← helper" in (e.get("text") or ""))
+        words = " ".join([reason, lead_note] + [w for _, w in said])
+        fids = list(dict.fromkeys(re.findall(r"\bF-\d+\b", words)))
+        fups: dict[str, str] = {}
+        for m in b.messages(limit=2000):  # oldest first, so the latest wording of each follow-up wins
+            mm = re.match(r"Follow-up for you \((F-\d+)\):\s*(.*)", m.get("text") or "", re.S)
+            if m.get("recipient") == "human" and mm and (mm.group(1) in fids or any(f in mm.group(2) for f in fids)
+                                                         or re.search(rf"\b{re.escape(key)}\b", mm.group(2))):
+                fups.pop(mm.group(1), None)  # keep the order of the latest wording: newest last
+                fups[mm.group(1)] = mm.group(2).strip()
+        named = set(re.findall(r"\b[TD]-\d+\b", " ".join(fups.values())))
+        open_ = {i["key"]: i for i in b.items() if i.get("status") != "done" and i["key"] != key}
+        same = {k for k in named if k in open_}
+        for k, i in open_.items():
+            if fids and k not in same and i.get("status") == "blocked":
+                txt = " ".join((e.get("text") or "") for e in b.events(item_key=k, limit=120)
+                               if "Blocked" in (e.get("text") or ""))
+                if any(re.search(rf"\b{f}\b", txt) for f in fids):
+                    same.add(k)
+        only_person = re.search(r"human-owned|only a person|\.sdlc/bin|the human sets", words + " ".join(fups.values()), re.I)
+
+        out = [f"# {key} is waiting for you", "", f"**{a.get('title', '')}**", "", "## Why it stopped", ""]
+        out += [f"- **{who}:** {why}" for who, why in said]
+        if reason and not any(reason in why for _, why in said):
+            out.append(f"- **Escalated because:** {reason}")
+        if not said and not reason:
+            out.append("- The task history does not say. Ask the team lead on the right: \"What exactly are you stuck on?\"")
+        if only_person:
+            out += ["", "The team cannot fix this itself: it is in a file or setting only a person may change."]
+        tried = []
+        if helps:
+            tried.append(f"- A teammate was asked to help {plural(helps)}.")
+        if resumes:
+            last = resumes[-1].split(": ", 1)[-1].strip()
+            tried.append(f"- It was already sent back {plural(len(resumes))}. The last guidance was: \"{last[:160]}\"")
+        if tried:
+            out += ["", "## What was already tried", ""] + tried
+        out += ["", "## What is needed from you", ""]
+        for n, (f, text) in enumerate(reversed(list(fups.items()))):  # newest first: it says what is still open
+            closed = (b.item(f) or {}).get("status") == "done"
+            out += [f"**Follow-up {f}**" + (" (the latest)" if n == 0 and len(fups) > 1 else "")
+                    + (" · marked closed" if closed else ""), ""]
+            for para in re.split(r"\n\s*\n", text):
+                out += ["> " + " ".join(para.split()), ""]
+        if lead_note:
+            out += [("**The lead's latest note:** " if fups else "") + lead_note, ""]
+        if not fups and not lead_note:
+            out += ["Tell the team how to continue. If the reason above does not say what they need, ask the team lead "
+                    "on the right before you resume.", ""]
+        if same:
+            out += ["## Stuck on the same cause", "",
+                    ", ".join(sorted(same, key=num)) + ". One fix should release all of them.", ""]
+        out += ["## How to answer", "",
+                "- **You fixed it:** say what you changed (for example \"fixed " + (next(reversed(fups), "the config")) + "\") "
+                "and resume. The team runs its checks again.",
+                "- **You want the team to choose:** say so. It takes the safest option and writes the decision in its commit.",
+                "- **Only \"resume\":** nothing has changed, so the task will stop again for the same reason."]
+        return "\n".join(out)
 
     def file(self, rel: str) -> Path | None:
         """Images the documents show (diagram); only image types inside sdlc/."""

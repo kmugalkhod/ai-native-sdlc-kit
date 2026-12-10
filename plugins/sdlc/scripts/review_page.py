@@ -254,14 +254,21 @@ function renderGate() {
     <textarea id="gtext" placeholder="Note, or the changes you want (needed for Request changes)"></textarea>
     <div class="row"><button class="btn primary" data-a="approve">✓ Approve</button><button class="btn" data-a="changes">Request changes</button>
     <button class="btn" data-a="stop" title="Stop the loop here; run it again later to continue">Stop here</button></div>`;
-  else if (d.kind === "escalation") g.innerHTML = `<p><b>${esc(d.key)} needs your guidance.</b> Tell the team how to continue; the task resumes right away.</p>
-    <textarea id="gtext" placeholder="Your guidance for the team"></textarea><div class="row"><button class="btn primary" data-a="resume">Resume with this guidance</button></div>`;
+  else if (d.kind === "escalation") g.innerHTML = `<p><b>${esc(d.key)} needs your guidance.</b> Why it stopped and what is needed are on the left. Pick an answer or write your own; the task resumes right away.</p>
+    <div class="row" style="flex-wrap:wrap;margin-bottom:8px"><button class="btn" data-fill="Fixed: I made the change the follow-up asks for. Run your checks again.">I fixed it</button><button class="btn" data-fill="Decide yourselves: take the safest option that keeps to the spec, and write the decision and the reason in the commit.">Team decides</button></div>
+    <textarea id="gtext" placeholder="Your guidance for the team"></textarea><p id="gwarn" hidden style="margin:6px 0 0;font-size:13px;color:#b45309"></p><div class="row"><button class="btn primary" data-a="resume">Resume with this guidance</button></div>`;
   else { g.hidden = true; return; }
+  S.warned = false;
+  g.querySelectorAll("[data-fill]").forEach(b => b.onclick = () => { $("gtext").value = b.dataset.fill; $("gtext").focus(); });
   g.querySelectorAll("[data-a]").forEach(b => b.onclick = () => decide(b.dataset.a));
 }
 async function decide(action) {
   const t = ($("gtext") && $("gtext").value.trim()) || "";
   if ((action === "changes" || action === "resume") && !t) { $("gtext").focus(); return; }
+  if (action === "resume" && !S.warned && /^(resume|continue|ok|okay|go|go ahead|yes|proceed|carry on)[\s.!]*$/i.test(t)) {
+    S.warned = true; const w = $("gwarn");
+    if (w) { w.hidden = false; w.textContent = "That tells the team nothing new, so the task will most likely stop again for the same reason. Say what you changed or what to do. Press Resume again to send it anyway."; return; }
+  }
   $("gate").querySelectorAll("button").forEach(b => b.disabled = true);
   const r = await api("api/review/decide", { id: S.cur, action, text: t, change: CH });
   if (r.error) { $("gate").classList.add("err"); $("gate").querySelector("p").textContent = r.error; $("gate").querySelectorAll("button").forEach(b => b.disabled = false); return; }
